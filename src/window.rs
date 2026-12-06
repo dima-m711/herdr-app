@@ -4288,6 +4288,11 @@ impl AppWindow {
                 self.write_person(|p| p.zoom = zoom, window, cx);
             }
             "app.quit" => cx.quit(),
+            name if name.starts_with("web.") => {
+                if let Err(error) = crate::native_views::command(name, a) {
+                    return self.fail(error);
+                }
+            }
             "app.update" | "app.restart" => {
                 let updating = name == "app.update";
                 if updating {

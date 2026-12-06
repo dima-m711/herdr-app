@@ -918,6 +918,9 @@ The main ones:
   out of the sidebar and machine pickers. When an SSH entry shadows a herd
   member, Switch to herd removes only the SSH entry.
 - Window: `window.minimize`, `window.maximize` (or back), `window.close`.
+- Web views (a mod's `native_web` with a view id): `web.go {view, url}`,
+  `web.back {view}`, `web.forward {view}`, `web.reload {view}`, `web.stop {view}`,
+  `web.zoom {view, by?}` (1 in, -1 out, 0 normal), `web.find {view, text, backwards?}`.
 - macOS: `app.quit`, `app.hide`, `app.hide_others`, `app.show_all`.
 
 When the user runs a command without a required name (a key, a click), Herdr
@@ -1168,7 +1171,14 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
 - Native views (macOS only, off unless settings.json has `"native_views": true`):
   `import { native_web, native_surface } from "gpui-component"`.
   `native_web("https://…")` shows a page in a system web view, which takes its
-  own pointer and keyboard input. `native_surface("name")` shows the frames
+  own pointer and keyboard input. `native_web(url, view, profile)`: with a view
+  id the view stays the same when `url` changes (it goes there), the `web.*`
+  commands drive it, and `shared("native_web:<view>")` is its `{url, title,
+  loading, progress, can_go_back, can_go_forward, zoom}`. `profile` (default
+  `default`, `temporary` keeps nothing) names its cookies and site data, kept
+  apart for each app home (macOS 14). Popup windows open in place, other schemes
+  (`mailto:`) go to the system, downloads go to ~/Downloads with a toast.
+  `native_surface("name")` shows the frames
   another process hands over as IOSurfaces, without copying: one mach message a
   frame to the service named in `native-surface.service` in this folder
   (`msgh_id` 1, one port descriptor with the surface's mach port, then the name

@@ -1,6 +1,9 @@
 //! Native views as mod elements: macOS only, and off unless settings.json sets `native_views`.
 //!
-//! - `native_web(url)`: a system web view on an http(s) page.
+//! - `native_web(url, view?, profile?)`: a system web view on an http(s) page. With a `view` id the
+//!   view keeps its identity when `url` changes (it navigates there), the `web.*` commands drive it,
+//!   and its state is the shared value `native_web:<view>`. Its website data is the named profile's
+//!   (`default` unless given; `temporary` keeps nothing), kept apart for each app home.
 //! - `native_surface(name)`: the frames another process hands over for `name`, as IOSurfaces.
 //!
 //! Both are [`gpui::NativeView`]s: platform views GPUI composites beneath its own drawing, so popups
@@ -27,19 +30,43 @@ use std::sync::Arc;
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum Spec {
-    Web(String),
+    Web(Web),
     Surface(String),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct Web {
+    url: String,
+    view: Option<String>,
+    profile: String,
+}
+
+impl Web {
+    /// What commands and the shared state call it: its view id, else its first page.
+    fn id(&self) -> &str {
+        self.view.as_deref().unwrap_or(&self.url)
+    }
+}
+
 impl Spec {
-    /// The view's identity: mod copies naming the same page or surface share one view.
+    /// The view's identity: mod copies naming the same view (or page) or surface share one view.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn key(&self) -> String {
         match self {
-            Spec::Web(url) => format!("web:{url}"),
+            Spec::Web(web) => web_key(web.id()),
             Spec::Surface(name) => format!("surface:{name}"),
         }
     }
+}
+
+fn web_key(id: &str) -> String {
+    format!("web:{id}")
+}
+
+/// The shared value a web view's state is published under.
+pub fn state_key(id: &str) -> String {
+    format!("native_web:{id}")
 }
 
 /// Whether a mod may create a native view here, and what to tell it when it may not.
@@ -77,6 +104,101 @@ fn surface_name(name: &str) -> Result<String, String> {
     }
 }
 
+fn view_id(view: &str) -> Result<String, String> {
+    if view.is_empty() || view.len() > 63 || view.chars().any(char::is_control) {
+        Err("native_web needs a view id of 1 to 63 bytes".into())
+    } else {
+        Ok(view.to_owned())
+    }
+}
+
+const TEMPORARY: &str = "temporary";
+
+fn profile_name(profile: &str) -> Result<String, String> {
+    let fits = !profile.is_empty() && profile.len() <= 63 && profile.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if fits { Ok(profile.to_owned()) } else { Err("native_web's profile is 1 to 63 letters, digits, - or _".into()) }
+}
+
+/// The website data store of a profile in this app home, as the UUID WebKit keeps it under.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn profile_uuid(home: &std::path::Path, profile: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::new().chain_update(home.as_os_str().as_encoded_bytes()).chain_update([0]).chain_update(profile).finalize();
+    let mut bytes: [u8; 16] = digest[..16].try_into().expect("16 bytes");
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+}
+
+const ZOOMS: [f64; 13] = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+
+/// The page zoom a step away from `current` (`by` 0: back to 1).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn next_zoom(current: f64, by: i64) -> f64 {
+    if by == 0 {
+        return 1.0;
+    }
+    let nearest = (0..ZOOMS.len()).min_by(|&a, &b| (ZOOMS[a] - current).abs().total_cmp(&(ZOOMS[b] - current).abs())).expect("zoom steps");
+    ZOOMS[(nearest as i64 + by).clamp(0, ZOOMS.len() as i64 - 1) as usize]
+}
+
+/// Where a download goes: its name in `dir`, numbered when that is taken.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn download_path(dir: &std::path::Path, suggested: &str) -> std::path::PathBuf {
+    let name = std::path::Path::new(suggested).file_name().and_then(|n| n.to_str()).filter(|n| !n.starts_with('.')).unwrap_or("download");
+    let path = std::path::Path::new(name);
+    let (stem, extension) = match (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str())) {
+        (Some(stem), Some(extension)) => (stem, format!(".{extension}")),
+        _ => (name, String::new()),
+    };
+    (0..)
+        .map(|n| dir.join(if n == 0 { format!("{stem}{extension}") } else { format!("{stem} ({n}){extension}") }))
+        .find(|candidate| !candidate.exists())
+        .expect("a free name")
+}
+
+/// What a `web.*` command asks of a view.
+#[derive(Debug, PartialEq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum Action {
+    Go(String),
+    Back,
+    Forward,
+    Reload,
+    Stop,
+    Zoom(i64),
+    Find { text: String, backwards: bool },
+}
+
+fn parse_command(name: &str, args: &serde_json::Value) -> Result<(String, Action), String> {
+    let text = |key: &str| args.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+    let view = text("view").ok_or("a web command needs the view's id")?;
+    let action = match name {
+        "web.go" => Action::Go(web_address(&text("url").ok_or("web.go needs a url")?)?),
+        "web.back" => Action::Back,
+        "web.forward" => Action::Forward,
+        "web.reload" => Action::Reload,
+        "web.stop" => Action::Stop,
+        "web.zoom" => Action::Zoom(args.get("by").map_or(Some(1), serde_json::Value::as_i64).ok_or("web.zoom's by is 1, -1 or 0")?.signum()),
+        "web.find" => Action::Find { text: text("text").ok_or("web.find needs the text")?, backwards: args.get("backwards").and_then(serde_json::Value::as_bool).unwrap_or(false) },
+        _ => return Err(format!("no web command {name}")),
+    };
+    Ok((view, action))
+}
+
+/// Runs a `web.*` command on the web view with that id.
+pub fn command(name: &str, args: &serde_json::Value) -> Result<(), String> {
+    let (view, action) = parse_command(name, args)?;
+    #[cfg(target_os = "macos")]
+    return mac::run(&web_key(&view), action);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (view, action);
+        Err("native views are only supported on macOS".into())
+    }
+}
+
 /// The elements mods import from the shell's component module. Declared on every platform, so
 /// the typings are the same everywhere; creating one fails where it cannot work.
 pub fn components() -> FrozenComponentRegistry {
@@ -84,20 +206,35 @@ pub fn components() -> FrozenComponentRegistry {
         Some(ComponentArgument::String(text)) => text.clone(),
         _ => String::new(),
     };
+    let optional = |args: &[ComponentArgument], at: usize| match args.get(at) {
+        Some(ComponentArgument::String(text)) => Some(text.clone()),
+        Some(ComponentArgument::Optional(Some(inner))) => match &**inner {
+            ComponentArgument::String(text) => Some(text.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
     let mut registry = ComponentRegistry::new(COMPONENT_REGISTRY_API_VERSION, DEFAULT_COMPONENT_MODULE).expect("the component module is free");
     registry
         .register(
             ComponentDescriptor::new("NativeWeb", Arc::new(Native))
                 .with_constructors(vec![ConstructorDescriptor::new(
                     "native_web",
-                    vec![ArgumentDescriptor::new("url", ArgumentSchema::String)],
+                    vec![
+                        ArgumentDescriptor::new("url", ArgumentSchema::String),
+                        ArgumentDescriptor::new("view", ArgumentSchema::Optional(Box::new(ArgumentSchema::String))),
+                        ArgumentDescriptor::new("profile", ArgumentSchema::Optional(Box::new(ArgumentSchema::String))),
+                    ],
                     move |args| {
                         admit(enabled())?;
-                        Ok(ComponentPayload::new(Spec::Web(web_address(&text(args))?)))
+                        let url = web_address(&text(args))?;
+                        let view = optional(args, 1).map(|view| view_id(&view)).transpose()?;
+                        let profile = profile_name(&optional(args, 2).unwrap_or_else(|| "default".into()))?;
+                        Ok(ComponentPayload::new(Spec::Web(Web { url, view, profile })))
                     },
                 )])
                 .with_documentation(
-                    "An http(s) page in a system web view, composited beneath Herdr's own drawing: popups cover it, and it takes its own pointer and keyboard input. macOS only; needs `native_views: true` in settings.json. Fills its parent unless sized.",
+                    "An http(s) page in a system web view, composited beneath Herdr's own drawing: popups cover it, and it takes its own pointer and keyboard input. With a `view` id it keeps its identity when `url` changes (it goes there), `web.go`/`web.back`/`web.forward`/`web.reload`/`web.stop`/`web.zoom`/`web.find` drive it, and `shared(\"native_web:<view>\")` is its {url, title, loading, progress, can_go_back, can_go_forward, zoom}. `profile` names its website data (default `default`; `temporary` keeps none). Pages open in place of popup windows, other schemes go to the system, downloads go to ~/Downloads. macOS only; needs `native_views: true` in settings.json. Fills its parent unless sized.",
                 ),
         )
         .expect("NativeWeb registers");
@@ -136,7 +273,7 @@ impl ComponentMaterializer for Native {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use super::Spec;
+    use super::{Action, Spec};
     use gpui::{AnyElement, App, IntoElement as _, ParentElement as _, Refineable as _, Styled as _, div};
     use herdr_shell::MaterializeRequest;
     use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
@@ -153,6 +290,7 @@ mod mac {
         owners: usize,
         /// A frame has been shown on it (logged once, to tell a silent renderer from a wrong name).
         framed: Cell<bool>,
+        web: Option<web::Page>,
     }
 
     thread_local! {
@@ -172,13 +310,22 @@ mod mac {
         let key = spec.key();
         let effects = request.app_effects()?;
         let native = request.with_window_app(|window, cx| {
-            let native = match attached(&key, window) {
-                Some(native) => native,
-                None => {
-                    if matches!(spec, Spec::Surface(_)) {
-                        frames::listen(cx);
-                    }
-                    attach(key.clone(), make_view(&spec)?, window, cx)?
+            let native = match (attached(&key, window), &spec) {
+                (Some(native), Spec::Web(page)) => {
+                    web::follow(&key, &page.url);
+                    native
+                }
+                (Some(native), Spec::Surface(_)) => native,
+                (None, Spec::Surface(_)) => {
+                    frames::listen(cx);
+                    attach(key.clone(), surface_view(), window, cx)?
+                }
+                (None, Spec::Web(page)) => {
+                    let (view, delegate) = web::make(page)?;
+                    let native = attach(key.clone(), view, window, cx)?;
+                    web::adopt(&key, page, delegate);
+                    web::publish(cx);
+                    native
                 }
             };
             // Each mod copy showing the view holds it, once; its hold ends when the copy closes.
@@ -207,7 +354,7 @@ mod mac {
         SLOTS.with_borrow_mut(|slots| {
             let owners = slots.get(&key).map_or(0, |old| old.owners);
             tracing::debug!("native view attached: {key}");
-            slots.insert(key, Slot { native: native.clone(), view, window: window.window_handle(), owners, framed: Cell::new(false) });
+            slots.insert(key, Slot { native: native.clone(), view, window: window.window_handle(), owners, framed: Cell::new(false), web: None });
         });
         Ok(native)
     }
@@ -239,30 +386,370 @@ mod mac {
         SLOTS.with_borrow(|slots| slots.contains_key(key))
     }
 
-    fn make_view(spec: &Spec) -> anyhow::Result<Retained<AnyObject>> {
-        match spec {
-            // SAFETY: plain AppKit calls on the main thread (render runs there).
-            Spec::Surface(_) => unsafe {
-                let view: Retained<AnyObject> = msg_send![class!(NSView), new];
-                let _: () = msg_send![&*view, setWantsLayer: true];
-                Ok(view)
-            },
-            Spec::Web(url) => {
-                let class = objc2::runtime::AnyClass::get(c"WKWebView").ok_or_else(|| anyhow::anyhow!("WebKit is not available"))?;
-                let text = objc2_foundation::NSString::from_str(url);
-                // SAFETY: plain WebKit calls on the main thread.
-                unsafe {
-                    let address: *mut AnyObject = msg_send![class!(NSURL), URLWithString: &*text];
-                    anyhow::ensure!(!address.is_null(), "not a URL: {url}");
-                    let view: Retained<AnyObject> = msg_send![class, new];
-                    // Pinch zooms the page, as in Safari (off by default in a bare web view).
-                    let _: () = msg_send![&*view, setAllowsMagnification: true];
-                    let request: *mut AnyObject = msg_send![class!(NSURLRequest), requestWithURL: address];
-                    let _: *mut AnyObject = msg_send![&*view, loadRequest: request];
-                    Ok(view)
+    fn surface_view() -> Retained<AnyObject> {
+        // SAFETY: plain AppKit calls on the main thread (render runs there).
+        unsafe {
+            let view: Retained<AnyObject> = msg_send![class!(NSView), new];
+            let _: () = msg_send![&*view, setWantsLayer: true];
+            view
+        }
+    }
+
+    pub(super) fn run(key: &str, action: Action) -> Result<(), String> {
+        let view = SLOTS.with_borrow(|slots| slots.get(key).filter(|slot| slot.web.is_some()).map(|slot| slot.view.clone()));
+        let view = view.ok_or_else(|| format!("no web view {}", key.trim_start_matches("web:")))?;
+        web::act(&view, action);
+        Ok(())
+    }
+
+    /// The pages in web views: their website data, what the mod asked to show, the delegate that
+    /// decides about popups, other schemes and downloads, and the state published for the mod.
+    pub(super) mod web {
+        use super::SLOTS;
+        use crate::native_views::{Action, TEMPORARY, Web, download_path, next_zoom, profile_uuid, state_key};
+        use block2::DynBlock;
+        use gpui::App;
+        use objc2::{AnyThread, DefinedClass, class, define_class, msg_send, rc::Retained, runtime::{AnyObject, NSObject}};
+        use objc2_foundation::NSString;
+        use serde_json::{Value, json};
+        use std::{cell::{Cell, RefCell}, collections::HashMap, path::PathBuf, time::Duration};
+
+        pub(in super::super) struct Page {
+            id: String,
+            requested: RefCell<String>,
+            published: RefCell<Value>,
+            _delegate: Retained<Delegate>,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Rect {
+            x: f64,
+            y: f64,
+            width: f64,
+            height: f64,
+        }
+
+        // SAFETY: the layout of CGRect: a CGPoint then a CGSize, each two CGFloats (f64 here).
+        unsafe impl objc2::Encode for Rect {
+            const ENCODING: objc2::Encoding = objc2::Encoding::Struct(
+                "CGRect",
+                &[objc2::Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]), objc2::Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING])],
+            );
+        }
+
+        pub(in super::super) struct DelegateState {
+            id: String,
+            downloads: RefCell<HashMap<usize, PathBuf>>,
+        }
+
+        define_class!(
+            // SAFETY: NSObject has no subclassing requirements and Delegate does not implement Drop.
+            #[unsafe(super(NSObject))]
+            #[ivars = DelegateState]
+            pub(in super::super) struct Delegate;
+
+            impl Delegate {
+                #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+                fn navigation_action(&self, _view: &AnyObject, action: &AnyObject, decide: &DynBlock<dyn Fn(isize)>) {
+                    // SAFETY: a WKNavigationAction WebKit passed.
+                    let download = unsafe { responds(action, objc2::sel!(shouldPerformDownload)) && msg_send![action, shouldPerformDownload] };
+                    if download {
+                        return decide.call((2,));
+                    }
+                    // SAFETY: as above; its request has a URL.
+                    let url: *mut AnyObject = unsafe {
+                        let request: *mut AnyObject = msg_send![action, request];
+                        msg_send![request, URL]
+                    };
+                    // SAFETY: a live NSURL or nil.
+                    let scheme = if url.is_null() { String::new() } else { text(unsafe { msg_send![url, scheme] }).unwrap_or_default().to_ascii_lowercase() };
+                    if url.is_null() || matches!(scheme.as_str(), "http" | "https" | "about" | "data" | "blob" | "") {
+                        return decide.call((1,));
+                    }
+                    // SAFETY: a live NSURL; NSWorkspace opens it with the app that takes the scheme.
+                    let _: bool = unsafe {
+                        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+                        msg_send![workspace, openURL: url]
+                    };
+                    decide.call((0,));
+                }
+
+                #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+                fn navigation_response(&self, _view: &AnyObject, response: &AnyObject, decide: &DynBlock<dyn Fn(isize)>) {
+                    // SAFETY: a WKNavigationResponse WebKit passed.
+                    let shown: bool = unsafe { msg_send![response, canShowMIMEType] };
+                    decide.call((if shown { 1 } else { 2 },));
+                }
+
+                #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
+                fn action_download(&self, _view: &AnyObject, _action: &AnyObject, download: &AnyObject) {
+                    // SAFETY: a WKDownload; it keeps its delegate weakly, and the page keeps this one.
+                    let _: () = unsafe { msg_send![download, setDelegate: self] };
+                }
+
+                #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
+                fn response_download(&self, _view: &AnyObject, _response: &AnyObject, download: &AnyObject) {
+                    // SAFETY: as above.
+                    let _: () = unsafe { msg_send![download, setDelegate: self] };
+                }
+
+                #[unsafe(method(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:))]
+                fn destination(&self, download: &AnyObject, _response: &AnyObject, suggested: &NSString, decide: &DynBlock<dyn Fn(*mut AnyObject)>) {
+                    let dir = downloads_dir();
+                    let path = download_path(&dir, &suggested.to_string());
+                    if std::fs::create_dir_all(&dir).is_err() {
+                        return decide.call((std::ptr::null_mut(),));
+                    }
+                    self.ivars().downloads.borrow_mut().insert(download as *const AnyObject as usize, path.clone());
+                    let text = NSString::from_str(&path.to_string_lossy());
+                    // SAFETY: a file URL for a path; WebKit writes the download there.
+                    let url: *mut AnyObject = unsafe { msg_send![class!(NSURL), fileURLWithPath: &*text] };
+                    decide.call((url,));
+                }
+
+                #[unsafe(method(downloadDidFinish:))]
+                fn download_finished(&self, download: &AnyObject) {
+                    if let Some(path) = self.ivars().downloads.borrow_mut().remove(&(download as *const AnyObject as usize)) {
+                        toast("Downloaded", &path.display().to_string(), "info");
+                    }
+                }
+
+                #[unsafe(method(download:didFailWithError:resumeData:))]
+                fn download_failed(&self, download: &AnyObject, error: &AnyObject, _resume: *mut AnyObject) {
+                    let path = self.ivars().downloads.borrow_mut().remove(&(download as *const AnyObject as usize));
+                    // SAFETY: an NSError WebKit passed.
+                    let reason = text(unsafe { msg_send![error, localizedDescription] }).unwrap_or_default();
+                    let name = path.map(|p| p.display().to_string()).unwrap_or_default();
+                    toast("Download failed", &format!("{name} {reason}"), "error");
+                }
+
+                #[unsafe(method(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+                fn new_window(&self, view: &AnyObject, _configuration: &AnyObject, action: &AnyObject, _features: &AnyObject) -> *mut AnyObject {
+                    // SAFETY: the web view and its action's request, from WebKit; nil asks for no new window.
+                    unsafe {
+                        let request: *mut AnyObject = msg_send![action, request];
+                        let _: *mut AnyObject = msg_send![view, loadRequest: request];
+                    }
+                    tracing::debug!("native web {}: a new window opened in place", self.ivars().id);
+                    std::ptr::null_mut()
+                }
+            }
+        );
+
+        impl Delegate {
+            fn new(id: String) -> Retained<Self> {
+                let this = Self::alloc().set_ivars(DelegateState { id, downloads: RefCell::new(HashMap::new()) });
+                // SAFETY: NSObject's init is its designated initializer.
+                unsafe { msg_send![super(this), init] }
+            }
+        }
+
+        fn responds(object: &AnyObject, selector: objc2::runtime::Sel) -> bool {
+            // SAFETY: every NSObject answers respondsToSelector:.
+            unsafe { msg_send![object, respondsToSelector: selector] }
+        }
+
+        fn text(value: Option<Retained<NSString>>) -> Option<String> {
+            value.map(|s| s.to_string())
+        }
+
+        fn downloads_dir() -> PathBuf {
+            std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Downloads")
+        }
+
+        fn toast(title: &str, body: &str, level: &str) {
+            crate::mods::request(crate::mods::Request::OpenOverlay {
+                id: crate::mods::new_overlay_id(),
+                spec: json!({ "kind": "toast", "notification": { "title": title, "body": body, "level": level } }),
+            });
+        }
+
+        fn url(address: &str) -> anyhow::Result<*mut AnyObject> {
+            let text = NSString::from_str(address);
+            // SAFETY: a plain Foundation call.
+            let url: *mut AnyObject = unsafe { msg_send![class!(NSURL), URLWithString: &*text] };
+            anyhow::ensure!(!url.is_null(), "not a URL: {address}");
+            Ok(url)
+        }
+
+        fn load(view: &AnyObject, address: &str) -> anyhow::Result<()> {
+            let url = url(address)?;
+            // SAFETY: plain WebKit calls on the main thread.
+            unsafe {
+                let request: *mut AnyObject = msg_send![class!(NSURLRequest), requestWithURL: url];
+                let _: *mut AnyObject = msg_send![view, loadRequest: request];
+            }
+            Ok(())
+        }
+
+        /// The profile's website data store: persistent and apart for each app home, or kept in memory.
+        fn store(profile: &str) -> Retained<AnyObject> {
+            // SAFETY: plain WebKit calls on the main thread.
+            unsafe {
+                if profile == TEMPORARY {
+                    return msg_send![class!(WKWebsiteDataStore), nonPersistentDataStore];
+                }
+                let profiles: bool = msg_send![class!(WKWebsiteDataStore), respondsToSelector: objc2::sel!(dataStoreForIdentifier:)];
+                if profiles {
+                    let uuid = NSString::from_str(&profile_uuid(&crate::mods::app_dir(), profile));
+                    let blank: objc2::rc::Allocated<AnyObject> = msg_send![class!(NSUUID), alloc];
+                    let identifier: Option<Retained<AnyObject>> = msg_send![blank, initWithUUIDString: &*uuid];
+                    if let Some(identifier) = identifier {
+                        return msg_send![class!(WKWebsiteDataStore), dataStoreForIdentifier: &*identifier];
+                    }
+                }
+                tracing::warn!("native web: profiles need macOS 14; {profile} uses the default store");
+                msg_send![class!(WKWebsiteDataStore), defaultDataStore]
+            }
+        }
+
+        pub(in super::super) fn make(page: &Web) -> anyhow::Result<(Retained<AnyObject>, Retained<Delegate>)> {
+            let class = objc2::runtime::AnyClass::get(c"WKWebView").ok_or_else(|| anyhow::anyhow!("WebKit is not available"))?;
+            let first = url(&page.url)?;
+            let delegate = Delegate::new(page.id().to_owned());
+            // SAFETY: plain WebKit calls on the main thread; the view keeps its delegates weakly and
+            // the page keeps the delegate.
+            let view = unsafe {
+                let configuration: Retained<AnyObject> = msg_send![class!(WKWebViewConfiguration), new];
+                let _: () = msg_send![&*configuration, setWebsiteDataStore: &*store(&page.profile)];
+                let frame = Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+                let blank: objc2::rc::Allocated<AnyObject> = msg_send![class, alloc];
+                let view: Retained<AnyObject> = msg_send![blank, initWithFrame: frame, configuration: &*configuration];
+                // Pinch zooms the page, as in Safari (off by default in a bare web view).
+                let _: () = msg_send![&*view, setAllowsMagnification: true];
+                let _: () = msg_send![&*view, setNavigationDelegate: &*delegate];
+                let _: () = msg_send![&*view, setUIDelegate: &*delegate];
+                let request: *mut AnyObject = msg_send![class!(NSURLRequest), requestWithURL: first];
+                let _: *mut AnyObject = msg_send![&*view, loadRequest: request];
+                view
+            };
+            Ok((view, delegate))
+        }
+
+        pub(in super::super) fn adopt(key: &str, page: &Web, delegate: Retained<Delegate>) {
+            SLOTS.with_borrow_mut(|slots| {
+                if let Some(slot) = slots.get_mut(key) {
+                    slot.web = Some(Page { id: page.id().to_owned(), requested: RefCell::new(page.url.clone()), published: RefCell::new(Value::Null), _delegate: delegate });
+                }
+            });
+        }
+
+        /// A mod that shows a view under its id at another `url` takes it there.
+        pub(in super::super) fn follow(key: &str, address: &str) {
+            let view = SLOTS.with_borrow(|slots| {
+                let slot = slots.get(key)?;
+                let page = slot.web.as_ref()?;
+                (*page.requested.borrow() != address).then(|| {
+                    page.requested.replace(address.to_owned());
+                    slot.view.clone()
+                })
+            });
+            if let Some(view) = view
+                && let Err(error) = load(&view, address)
+            {
+                tracing::warn!("native web: {error}");
+            }
+        }
+
+        pub(in super::super) fn act(view: &AnyObject, action: Action) {
+            // SAFETY: plain WebKit calls on the main thread on a live web view.
+            unsafe {
+                match action {
+                    Action::Go(address) => {
+                        if let Err(error) = load(view, &address) {
+                            tracing::warn!("native web: {error}");
+                        }
+                    }
+                    Action::Back => {
+                        let _: *mut AnyObject = msg_send![view, goBack];
+                    }
+                    Action::Forward => {
+                        let _: *mut AnyObject = msg_send![view, goForward];
+                    }
+                    Action::Reload => {
+                        let _: *mut AnyObject = msg_send![view, reload];
+                    }
+                    Action::Stop => {
+                        let _: () = msg_send![view, stopLoading];
+                    }
+                    Action::Zoom(by) => {
+                        let current: f64 = msg_send![view, pageZoom];
+                        let _: () = msg_send![view, setPageZoom: next_zoom(current, by)];
+                    }
+                    Action::Find { text, backwards } => {
+                        let script = format!("window.find({}, false, {backwards}, true)", serde_json::to_string(&text).expect("a string"));
+                        let script = NSString::from_str(&script);
+                        let done: Option<&DynBlock<dyn Fn(*mut AnyObject, *mut AnyObject)>> = None;
+                        let _: () = msg_send![view, evaluateJavaScript: &*script, completionHandler: done];
+                    }
                 }
             }
         }
+
+        fn state(view: &AnyObject) -> Value {
+            // SAFETY: plain WebKit getters on the main thread.
+            unsafe {
+                let address: *mut AnyObject = msg_send![view, URL];
+                let loading: bool = msg_send![view, isLoading];
+                let progress: f64 = msg_send![view, estimatedProgress];
+                let back: bool = msg_send![view, canGoBack];
+                let forward: bool = msg_send![view, canGoForward];
+                let zoom: f64 = msg_send![view, pageZoom];
+                let address = if address.is_null() { None } else { text(msg_send![address, absoluteString]) };
+                json!({
+                    "url": address,
+                    "title": text(msg_send![view, title]),
+                    "loading": loading,
+                    "progress": (progress * 100.0).round() / 100.0,
+                    "can_go_back": back,
+                    "can_go_forward": forward,
+                    "zoom": zoom,
+                })
+            }
+        }
+
+        thread_local! {
+            static PUBLISHING: Cell<bool> = const { Cell::new(false) };
+        }
+
+        /// Publishes each web view's state while any is open, as it changes.
+        pub(in super::super) fn publish(cx: &mut App) {
+            if PUBLISHING.replace(true) {
+                return;
+            }
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(200)).await;
+                    if !cx.update(|_| publish_changes()) {
+                        PUBLISHING.set(false);
+                        return;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        /// Whether any web view is still open.
+        fn publish_changes() -> bool {
+            let mut changes = Vec::new();
+            let open = SLOTS.with_borrow(|slots| {
+                let pages: Vec<_> = slots.values().filter_map(|slot| Some((slot, slot.web.as_ref()?))).collect();
+                for (slot, page) in &pages {
+                    let now = state(&slot.view);
+                    if *page.published.borrow() != now {
+                        page.published.replace(now.clone());
+                        changes.push((state_key(&page.id), now));
+                    }
+                }
+                !pages.is_empty()
+            });
+            for (key, value) in changes {
+                crate::mods::set_shared(key, value);
+            }
+            open
+        }
+
     }
 
     /// Frames for `native_surface`, handed over as mach ports (see the module's header).
@@ -475,6 +962,87 @@ mod tests {
         assert!(surface_name("cad:dock").is_ok());
         assert!(surface_name("").is_err());
         assert!(surface_name(&"n".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn a_web_view_is_known_by_its_view_id_else_its_first_page() {
+        let page = |view: Option<&str>| Spec::Web(Web { url: "https://a.test/".into(), view: view.map(str::to_owned), profile: "default".into() });
+        assert_eq!(page(Some("t3")).key(), "web:t3");
+        assert_eq!(page(None).key(), "web:https://a.test/");
+        assert_eq!(state_key("t3"), "native_web:t3");
+        assert!(view_id("t3").is_ok());
+        assert!(view_id("").is_err());
+        assert!(view_id("a\nb").is_err());
+        assert!(view_id(&"v".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn profiles_are_plain_names_kept_apart_for_each_app_home() {
+        assert!(profile_name("work").is_ok());
+        assert!(profile_name(TEMPORARY).is_ok());
+        for refused in ["", "../x", "a b", &"p".repeat(64)] {
+            assert!(profile_name(refused).is_err(), "{refused:?} was taken");
+        }
+        let home = std::path::Path::new("/tmp/home-a");
+        let work = profile_uuid(home, "work");
+        assert_eq!(work, profile_uuid(home, "work"), "the same profile keeps its store");
+        assert_ne!(work, profile_uuid(home, "personal"));
+        assert_ne!(work, profile_uuid(std::path::Path::new("/tmp/home-b"), "work"));
+        let groups: Vec<usize> = work.split('-').map(str::len).collect();
+        assert_eq!(groups, [8, 4, 4, 4, 12]);
+        assert_eq!(&work[14..15], "5");
+        assert!("89AB".contains(&work[19..20]));
+    }
+
+    #[test]
+    fn zoom_steps_through_the_usual_levels() {
+        assert_eq!(next_zoom(1.0, 1), 1.1);
+        assert_eq!(next_zoom(1.0, -1), 0.9);
+        assert_eq!(next_zoom(1.3, 1), 1.5);
+        assert_eq!(next_zoom(3.0, 1), 3.0);
+        assert_eq!(next_zoom(0.5, -1), 0.5);
+        assert_eq!(next_zoom(2.0, 0), 1.0);
+    }
+
+    #[test]
+    fn a_download_takes_a_free_name_in_its_folder() {
+        let dir = std::env::temp_dir().join(format!("herdr-downloads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(download_path(&dir, "report.pdf"), dir.join("report.pdf"));
+        std::fs::write(dir.join("report.pdf"), "").unwrap();
+        assert_eq!(download_path(&dir, "report.pdf"), dir.join("report (1).pdf"));
+        assert_eq!(download_path(&dir, "../../etc/passwd"), dir.join("passwd"));
+        assert_eq!(download_path(&dir, ".hidden"), dir.join("download"));
+        assert_eq!(download_path(&dir, ""), dir.join("download"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn web_commands_name_a_view_and_what_to_do() {
+        use serde_json::json;
+        let parse = |name: &str, args: serde_json::Value| parse_command(name, &args);
+        assert_eq!(parse("web.back", json!({"view": "t3"})), Ok(("t3".into(), Action::Back)));
+        assert_eq!(parse("web.go", json!({"view": "t3", "url": "https://b.test/"})), Ok(("t3".into(), Action::Go("https://b.test/".into()))));
+        assert!(parse("web.go", json!({"view": "t3", "url": "file:///etc/hosts"})).is_err());
+        assert_eq!(parse("web.zoom", json!({"view": "t3"})), Ok(("t3".into(), Action::Zoom(1))));
+        assert_eq!(parse("web.zoom", json!({"view": "t3", "by": -3})), Ok(("t3".into(), Action::Zoom(-1))));
+        assert_eq!(parse("web.zoom", json!({"view": "t3", "by": 0})), Ok(("t3".into(), Action::Zoom(0))));
+        assert_eq!(
+            parse("web.find", json!({"view": "t3", "text": "row 5", "backwards": true})),
+            Ok(("t3".into(), Action::Find { text: "row 5".into(), backwards: true }))
+        );
+        assert!(parse("web.back", json!({})).is_err(), "no view");
+        assert!(parse("web.find", json!({"view": "t3"})).is_err(), "no text");
+        assert!(parse("web.fly", json!({"view": "t3"})).is_err());
+        for name in ["web.go", "web.back", "web.forward", "web.reload", "web.stop", "web.zoom", "web.find"] {
+            assert!(crate::commands::find(name).is_some(), "{name} is not a command");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_command_for_a_view_nobody_shows_says_so() {
+        assert_eq!(command("web.reload", &serde_json::json!({"view": "nowhere"})), Err("no web view nowhere".into()));
     }
 
     #[cfg(target_os = "macos")]
