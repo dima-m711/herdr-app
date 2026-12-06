@@ -527,6 +527,8 @@ export interface LinkClick {
     tab: string | null;
     space: string | null;
   };
+  /** `shift`: Shift was held with the click's Cmd (macOS) or Ctrl, asking to open it somewhere new, such as a new tab. */
+  modifiers: { shift: boolean };
 }
 
 /** Signature of the named handleLink export from link.js. */

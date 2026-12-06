@@ -1866,7 +1866,7 @@ impl AppWindow {
             let (block, addr) = (id.clone(), address.clone());
             let sub = cx.subscribe_in(&view, window, move |this, _, ev: &TerminalEvent, window, cx| match ev {
                 TerminalEvent::Peek(address) => this.peek_terminal(address, window, cx),
-                TerminalEvent::Link(click) => this.handle_link(&block, &addr, click, window, cx),
+                TerminalEvent::Link(click, shift) => this.handle_link(&block, &addr, click, *shift, window, cx),
                 TerminalEvent::TitleChanged => this.publish(cx),
                 TerminalEvent::ScrollChanged => {
                     mods::panes_scrolled();
@@ -2527,7 +2527,7 @@ impl AppWindow {
 
     // ---- core facts --------------------------------------------------------
 
-    fn handle_link(&mut self, block: &str, address: &str, click: &crate::links::Click, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_link(&mut self, block: &str, address: &str, click: &crate::links::Click, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
         let pane = block.strip_suffix(SWAP).unwrap_or(block);
         let tab = self.model.tab_of(pane);
         let space = self.model.space_of(pane).or_else(|| self.model.active_space());
@@ -2550,7 +2550,7 @@ impl AppWindow {
                 let call = this.update_in(cx, |this, window, cx| {
                     this.link_errors.remove(name);
                     let dir = dir.ok_or_else(|| anyhow::anyhow!("no mod folder {name:?}"))?;
-                    let payload = json!({ "link": link, "source": source });
+                    let payload = json!({ "link": link, "source": source, "modifiers": { "shift": shift } });
                     Ok::<_, anyhow::Error>(mods::handle_link(name, &dir, &payload, window, cx))
                 });
                 async move {
@@ -10133,7 +10133,7 @@ export default class Fixture extends View {
 
         view.update_in(cx, |this, window, cx| {
             let click = crate::links::Click { handlers: vec![("viewer".into(), json!("hang"))], native: None };
-            this.handle_link("mod", "t1", &click, window, cx);
+            this.handle_link("mod", "t1", &click, false, window, cx);
         });
         cx.run_until_parked();
         cx.executor().advance_clock(Duration::from_secs(29));

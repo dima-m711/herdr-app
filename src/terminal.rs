@@ -102,7 +102,8 @@ impl LinkCache {
 
 pub enum TerminalEvent {
     Peek(String),
-    Link(links::Click),
+    /// A link for the mods' handlers; true when Shift was held too (open it somewhere new).
+    Link(links::Click, bool),
     TitleChanged,
     SelectionChanged,
     /// History scroll position changed enough for mods that watch `panes().scroll`.
@@ -1414,11 +1415,11 @@ impl TerminalView {
         if self.link_cache.request(None) { self.link_generation.fetch_add(1, Ordering::Relaxed); }
     }
 
-    fn click_link(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+    fn click_link(&mut self, pos: Point<Pixels>, shift: bool, cx: &mut Context<Self>) -> bool {
         let remote = self.address.contains('/');
         if remote || crate::wsl::active().is_none() {
             if let Some((target, _)) = self.link_at_with(pos, |path| Some(links::resolve(path, self.cwd.as_deref(), remote))) {
-                Self::open_link(target, cx);
+                Self::open_link(target, shift, cx);
                 return true;
             }
             return false;
@@ -1427,7 +1428,7 @@ impl TerminalView {
         self.link_click_resolver = None;
         if query.paths.is_empty() {
             if let Some((target, _)) = terminal {
-                Self::open_link(target, cx);
+                Self::open_link(target, shift, cx);
                 return true;
             }
             return false;
@@ -1436,7 +1437,7 @@ impl TerminalView {
             && let Some(resolved) = &self.link_cache.resolved
         {
             if let Some((target, _)) = self.link_at_with(pos, |path| resolved.get(path).cloned()) {
-                Self::open_link(target, cx);
+                Self::open_link(target, shift, cx);
                 return true;
             }
             return false;
@@ -1450,16 +1451,16 @@ impl TerminalView {
                 if current == query && current_terminal == terminal
                     && let Some((target, _)) = this.link_at_with(pos, |path| resolved.get(path).cloned())
                 {
-                    Self::open_link(target, cx);
+                    Self::open_link(target, shift, cx);
                 }
             });
         }));
         true
     }
 
-    fn open_link(target: LinkTarget, cx: &mut Context<Self>) {
+    fn open_link(target: LinkTarget, shift: bool, cx: &mut Context<Self>) {
         match target {
-            LinkTarget::External(click) if !click.handlers.is_empty() => cx.emit(TerminalEvent::Link(click)),
+            LinkTarget::External(click) if !click.handlers.is_empty() => cx.emit(TerminalEvent::Link(click, shift)),
             LinkTarget::External(click) => {
                 if let Some(target) = click.native {
                     links::open(&target);
@@ -1862,7 +1863,7 @@ fn mouse_mods(m: Modifiers) -> GhosttyMods {
 
 fn link_mods(m: &Modifiers) -> bool {
     let key = if cfg!(target_os = "macos") { m.platform && !m.control } else { m.control && !m.platform };
-    key && !m.alt && !m.shift
+    key && !m.alt
 }
 
 fn local(g: &Grid, p: Point<Pixels>) -> (f32, f32) {
@@ -3385,7 +3386,7 @@ impl Render for TerminalView {
                 this.focus.focus(window, cx);
                 this.grid.borrow().request_fit();
                 cx.notify();
-                if link_mods(&ev.modifiers) && this.click_link(ev.position, cx) { return; }
+                if link_mods(&ev.modifiers) && this.click_link(ev.position, ev.modifiers.shift, cx) { return; }
                 let mut g = this.grid.borrow_mut();
                 if let (Some(track), Some(thumb)) = (g.track, g.thumb)
                     && track.contains(&ev.position)
@@ -3734,6 +3735,16 @@ impl Focusable for TerminalView {
 mod tests {
     use super::{ScrollTarget, pages_to_lines, scroll_target, scroll_state_changed};
     use serde_json::{Value, json};
+
+    #[test]
+    fn a_link_opens_with_the_platform_key_and_shift_may_join_it() {
+        use gpui::Modifiers;
+        let key = if cfg!(target_os = "macos") { Modifiers { platform: true, ..Default::default() } } else { Modifiers { control: true, ..Default::default() } };
+        assert!(super::link_mods(&key));
+        assert!(super::link_mods(&Modifiers { shift: true, ..key }));
+        assert!(!super::link_mods(&Modifiers { alt: true, ..key }));
+        assert!(!super::link_mods(&Modifiers { shift: true, ..Default::default() }));
+    }
 
     #[test]
     fn scroll_refreshes_only_when_leaving_or_reaching_end_or_alternate_screen() {
