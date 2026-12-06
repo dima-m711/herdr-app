@@ -212,6 +212,18 @@ test("a rename entry may leave the name for the window to ask", async () => {
   expect(found.map((e: any) => e.title)).toEqual(["Rename this tab"]);
 });
 
+test("palette_with entries are listed only when the app has their command", async () => {
+  const found = await listed({ web: {
+    palette: [{ title: "Always", command: "tab.new", args: { name: "x" } }],
+    palette_with: {
+      "tab.rename": [{ title: "Has it", command: "web.copy" }],
+      "web.go": [{ title: "Lacks it", command: "web.copy-url" }],
+      "layout.resize": "not a list",
+    },
+  } });
+  expect(found.map((e: any) => e.title)).toEqual(["Always", "Has it"]);
+});
+
 test("a mod's entry that repeats a listed one isn't listed twice", async () => {
   const found = await listed({ a: { palette: [
     { title: "Mine", command: "tab.new" },

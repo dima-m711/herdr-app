@@ -79,7 +79,9 @@ function titleOf(name) {
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
-// The `palette` list of each mods/<name>/mod.json; unreadable ones are skipped.
+// The `palette` list of each mods/<name>/mod.json, and `palette_with` entries
+// (`{ "<command>": [entries] }`, listed only when the app has that command);
+// unreadable ones are skipped.
 export async function modPalettes(root) {
   const dir = `${root}/mods`;
   const found = [];
@@ -91,9 +93,14 @@ export async function modPalettes(root) {
   }
   for (const mod of names) {
     try {
-      const list = JSON.parse(await readFile(`${dir}/${mod}/mod.json`, "utf8")).palette;
-      if (!Array.isArray(list)) continue;
-      for (const p of list) {
+      const manifest = JSON.parse(await readFile(`${dir}/${mod}/mod.json`, "utf8"));
+      const list = (Array.isArray(manifest.palette) ? manifest.palette : []).map((p) => [p, null]);
+      if (isObject(manifest.palette_with)) {
+        for (const [requires, more] of Object.entries(manifest.palette_with)) {
+          if (Array.isArray(more)) list.push(...more.map((p) => [p, requires]));
+        }
+      }
+      for (const [p, requires] of list) {
         if (!isObject(p)) continue;
         if (p.command === "mod.open") {
           const name = p.args?.name;
@@ -103,7 +110,7 @@ export async function modPalettes(root) {
             continue;
           }
         }
-        found.push({ ...p, mod });
+        found.push({ ...p, mod, ...(requires ? { requires } : {}) });
       }
     } catch {}
   }
@@ -174,6 +181,7 @@ function entries(mods = []) {
   if (!mods.length) return all;
   const have = new Set(all.map((e) => entryId(e.name, e.args)));
   for (const p of mods) {
+    if (p.requires && !known.has(p.requires)) continue;
     const e = modEntry(p, known);
     const id = e && entryId(e.name, e.args);
     if (!e || have.has(id)) continue;

@@ -1153,6 +1153,8 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `tab.new {mod, props}` to open one with props. `group` defaults to "Mod"
   ("Recent" is reserved). `words` is an optional string of search terms.
   Malformed entries and duplicate command and argument pairs are skipped.
+  `"palette_with": { "<command>": [entries] }` lists entries only when the app
+  has that command (`web.go` for pages); apps without it never show them.
 
 - The first time Herdr sees a folder, it docks one copy per `mod.json` into
   the shown layout (`"none"`: only where a layout or another mod puts it).
