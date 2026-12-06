@@ -533,6 +533,8 @@ export interface LinkClick {
 export type HandleLink = (click: LinkClick) => "handled" | "pass" | Promise<"handled" | "pass">;
 
 /** The props this copy of the mod was given in the layout (or overlay).
+ *  A mod shown as a pane (`pane.split {mod}`, `tab.new {mod}`) also gets `pane`, its pane id,
+ *  unless its props are not an object or name a `pane` themselves.
  *  A layout's terminal_menu mod gets {tab: "pane", target: {pane: string, terminal: string}, overlay: string}.
  *  Target names the clicked pane/terminal, not necessarily the focused one; pass it to actions.
  *  Close the popup with closeOverlay(props().overlay). */

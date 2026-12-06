@@ -1569,7 +1569,10 @@ impl AppWindow {
                 {
                     mods.push(pane_header_mod(n, name, props));
                 }
-                visit(n, &mut terms, &mut mods);
+                match n.content() {
+                    Some(Content::Mod { name, props }) => mods.push((n.id.clone(), pane_mod(n, name, props))),
+                    _ => visit(n, &mut terms, &mut mods),
+                }
                 if let Some(a) = self.swapped.get(&n.id) {
                     terms.push((format!("{}{SWAP}", n.id), a.clone()));
                 }
@@ -1626,7 +1629,7 @@ impl AppWindow {
         for c in self.model.tabs() {
             for n in c.root.walk() {
                 if let Some(Content::Mod { name, props }) = n.content() {
-                    out.insert(n.id.clone(), inst(name, props));
+                    out.insert(n.id.clone(), pane_mod(n, name, props));
                 }
                 if let Some((name, props)) = &header
                     && n.is_pane()
@@ -6225,6 +6228,20 @@ fn float_mod(id: &str, name: &str, props: &Value) -> (String, Instance) {
 }
 
 /// A pane header's slot and copy, told which pane it sits on (a mod pane has no terminal).
+/// A mod shown as a pane learns which one from `props().pane`.
+fn pane_mod(n: &Node, name: &str, props: &Value) -> Instance {
+    let props = match props {
+        Value::Object(fields) if !fields.contains_key("pane") => {
+            let mut fields = fields.clone();
+            fields.insert("pane".into(), json!(n.id));
+            Value::Object(fields)
+        }
+        Value::Null => json!({ "pane": n.id }),
+        other => other.clone(),
+    };
+    Instance { name: name.to_owned(), props }
+}
+
 fn pane_header_mod(n: &Node, name: &str, props: &Value) -> (String, Instance) {
     let mut props = if props.is_object() { props.clone() } else { json!({}) };
     props["pane"] = json!(n.id);
@@ -7081,6 +7098,17 @@ mod tests {
         assert_eq!(AppAssets::cache_key("mods/probe/../icon.svg").as_ref(), "mods/probe/../icon.svg");
         #[cfg(windows)]
         assert_eq!(AppAssets::cache_key(r"mods\probe\icon.svg"), expected);
+    }
+
+    #[test]
+    fn a_pane_mod_is_told_its_pane_unless_its_props_say_otherwise() {
+        use super::{Content, Node, pane_mod};
+        use serde_json::{Value, json};
+        let pane = |props: Value| pane_mod(&Node::block("p4", Content::Mod { name: "web".into(), props: props.clone() }), "web", &props).props;
+        assert_eq!(pane(json!({ "url": "https://a.test/" })), json!({ "url": "https://a.test/", "pane": "p4" }));
+        assert_eq!(pane(Value::Null), json!({ "pane": "p4" }));
+        assert_eq!(pane(json!({ "pane": "mine" })), json!({ "pane": "mine" }));
+        assert_eq!(pane(json!("text")), json!("text"));
     }
 
     #[test]
