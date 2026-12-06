@@ -158,6 +158,29 @@ fn download_path(dir: &std::path::Path, suggested: &str) -> std::path::PathBuf {
         .expect("a free name")
 }
 
+/// The last value a page was given or published. It can be asked from inside AppKit
+/// callbacks, where a panic aborts the app, so it never panics: a value it can't reach
+/// counts as unchanged.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct Latest(std::cell::RefCell<serde_json::Value>);
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl Latest {
+    fn new(value: serde_json::Value) -> Self {
+        Self(std::cell::RefCell::new(value))
+    }
+
+    /// Keeps `value` and answers whether it differs from the last one.
+    fn update(&self, value: serde_json::Value) -> bool {
+        let Ok(mut last) = self.0.try_borrow_mut() else { return false };
+        let changed = *last != value;
+        if changed {
+            *last = value;
+        }
+        changed
+    }
+}
+
 /// What a `web.*` command asks of a view.
 #[derive(Debug, PartialEq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -396,7 +419,7 @@ mod mac {
     }
 
     pub(super) fn run(key: &str, action: Action) -> Result<(), String> {
-        let view = SLOTS.with_borrow(|slots| slots.get(key).filter(|slot| slot.web.is_some()).map(|slot| slot.view.clone()));
+        let view = SLOTS.with(|slots| slots.try_borrow().ok()?.get(key).filter(|slot| slot.web.is_some()).map(|slot| slot.view.clone()));
         let view = view.ok_or_else(|| format!("no web view {}", key.trim_start_matches("web:")))?;
         web::act(&view, action);
         Ok(())
@@ -406,7 +429,7 @@ mod mac {
     /// decides about popups, other schemes and downloads, and the state published for the mod.
     pub(super) mod web {
         use super::SLOTS;
-        use crate::native_views::{Action, TEMPORARY, Web, download_path, next_zoom, profile_uuid, state_key};
+        use crate::native_views::{Action, Latest, TEMPORARY, Web, download_path, next_zoom, profile_uuid, state_key};
         use block2::DynBlock;
         use gpui::App;
         use objc2::{AnyThread, DefinedClass, class, define_class, msg_send, rc::Retained, runtime::{AnyObject, NSObject}};
@@ -416,8 +439,8 @@ mod mac {
 
         pub(in super::super) struct Page {
             id: String,
-            requested: RefCell<String>,
-            published: RefCell<Value>,
+            requested: Latest,
+            published: Latest,
             _delegate: Retained<Delegate>,
         }
 
@@ -501,7 +524,11 @@ mod mac {
                     if std::fs::create_dir_all(&dir).is_err() {
                         return decide.call((std::ptr::null_mut(),));
                     }
-                    self.ivars().downloads.borrow_mut().insert(download as *const AnyObject as usize, path.clone());
+                    let Ok(mut downloads) = self.ivars().downloads.try_borrow_mut() else {
+                        return decide.call((std::ptr::null_mut(),));
+                    };
+                    downloads.insert(download as *const AnyObject as usize, path.clone());
+                    drop(downloads);
                     let text = NSString::from_str(&path.to_string_lossy());
                     // SAFETY: a file URL for a path; WebKit writes the download there.
                     let url: *mut AnyObject = unsafe { msg_send![class!(NSURL), fileURLWithPath: &*text] };
@@ -510,14 +537,14 @@ mod mac {
 
                 #[unsafe(method(downloadDidFinish:))]
                 fn download_finished(&self, download: &AnyObject) {
-                    if let Some(path) = self.ivars().downloads.borrow_mut().remove(&(download as *const AnyObject as usize)) {
+                    if let Some(path) = self.ivars().downloads.try_borrow_mut().ok().and_then(|mut d| d.remove(&(download as *const AnyObject as usize))) {
                         toast("Downloaded", &path.display().to_string(), "info");
                     }
                 }
 
                 #[unsafe(method(download:didFailWithError:resumeData:))]
                 fn download_failed(&self, download: &AnyObject, error: &AnyObject, _resume: *mut AnyObject) {
-                    let path = self.ivars().downloads.borrow_mut().remove(&(download as *const AnyObject as usize));
+                    let path = self.ivars().downloads.try_borrow_mut().ok().and_then(|mut d| d.remove(&(download as *const AnyObject as usize)));
                     // SAFETY: an NSError WebKit passed.
                     let reason = text(unsafe { msg_send![error, localizedDescription] }).unwrap_or_default();
                     let name = path.map(|p| p.display().to_string()).unwrap_or_default();
@@ -627,23 +654,25 @@ mod mac {
             Ok((view, delegate))
         }
 
+        // Everything here can run inside an AppKit callback (a key press that re-renders a
+        // mod, a WebKit delegate), where a panic aborts the app: no borrow here may panic.
         pub(in super::super) fn adopt(key: &str, page: &Web, delegate: Retained<Delegate>) {
-            SLOTS.with_borrow_mut(|slots| {
+            SLOTS.with(|slots| {
+                let Ok(mut slots) = slots.try_borrow_mut() else {
+                    return tracing::warn!("native web {}: busy, its state is not published", page.id());
+                };
                 if let Some(slot) = slots.get_mut(key) {
-                    slot.web = Some(Page { id: page.id().to_owned(), requested: RefCell::new(page.url.clone()), published: RefCell::new(Value::Null), _delegate: delegate });
+                    slot.web = Some(Page { id: page.id().to_owned(), requested: Latest::new(json!(page.url)), published: Latest::new(Value::Null), _delegate: delegate });
                 }
             });
         }
 
         /// A mod that shows a view under its id at another `url` takes it there.
         pub(in super::super) fn follow(key: &str, address: &str) {
-            let view = SLOTS.with_borrow(|slots| {
+            let view = SLOTS.with(|slots| {
+                let slots = slots.try_borrow().ok()?;
                 let slot = slots.get(key)?;
-                let page = slot.web.as_ref()?;
-                (*page.requested.borrow() != address).then(|| {
-                    page.requested.replace(address.to_owned());
-                    slot.view.clone()
-                })
+                slot.web.as_ref()?.requested.update(json!(address)).then(|| slot.view.clone())
             });
             if let Some(view) = view
                 && let Err(error) = load(&view, address)
@@ -730,24 +759,29 @@ mod mac {
             .detach();
         }
 
-        /// Whether any web view is still open.
+        /// Whether any web view is still open (or the slots were busy, to look again).
         fn publish_changes() -> bool {
-            let mut changes = Vec::new();
-            let open = SLOTS.with_borrow(|slots| {
-                let pages: Vec<_> = slots.values().filter_map(|slot| Some((slot, slot.web.as_ref()?))).collect();
-                for (slot, page) in &pages {
-                    let now = state(&slot.view);
-                    if *page.published.borrow() != now {
-                        page.published.replace(now.clone());
-                        changes.push((state_key(&page.id), now));
-                    }
-                }
-                !pages.is_empty()
+            let Some(pages) = SLOTS.with(|slots| {
+                let slots = slots.try_borrow().ok()?;
+                Some(slots.iter().filter(|(_, slot)| slot.web.is_some()).map(|(key, slot)| (key.clone(), slot.view.clone())).collect::<Vec<_>>())
+            }) else {
+                return true;
+            };
+            let states: Vec<_> = pages.iter().map(|(key, view)| (key.clone(), state(view))).collect();
+            let changes: Vec<_> = SLOTS.with(|slots| {
+                let Ok(slots) = slots.try_borrow() else { return Vec::new() };
+                states
+                    .into_iter()
+                    .filter_map(|(key, now)| {
+                        let page = slots.get(&key)?.web.as_ref()?;
+                        page.published.update(now.clone()).then(|| (state_key(&page.id), now))
+                    })
+                    .collect()
             });
             for (key, value) in changes {
                 crate::mods::set_shared(key, value);
             }
-            open
+            !pages.is_empty()
         }
 
     }
@@ -992,6 +1026,19 @@ mod tests {
         assert_eq!(groups, [8, 4, 4, 4, 12]);
         assert_eq!(&work[14..15], "5");
         assert!("89AB".contains(&work[19..20]));
+    }
+
+    #[test]
+    fn a_page_goes_to_a_new_address_once_and_never_panics_when_busy() {
+        use serde_json::json;
+        let requested = Latest::new(json!("https://a.test/"));
+        assert!(!requested.update(json!("https://a.test/")), "the same address stays");
+        assert!(requested.update(json!("https://www.google.com/search?q=rust%20lifetimes")));
+        assert!(!requested.update(json!("https://www.google.com/search?q=rust%20lifetimes")));
+        let held = requested.0.borrow();
+        assert!(!requested.update(json!("https://b.test/")), "busy: unchanged, no panic");
+        drop(held);
+        assert!(requested.update(json!("https://b.test/")));
     }
 
     #[test]
