@@ -1229,8 +1229,10 @@ that layout. Edit `link_handlers` to reorder or remove it.
 Export `handleLink(click)` from `link.js` (it can be async). It receives
 `{link, source, modifiers}` and can import the usual functions from `"herdr"`. The source
 names the clicked terminal and its machine, cwd, pane, tab and space.
-`modifiers.shift` is true for Shift+Cmd-click (Shift+Ctrl-click off macOS): open it
-somewhere new, such as a new tab.
+`modifiers` is `{shift, ctrl, alt}`: the keys held with the Cmd-click (Ctrl-click
+off macOS, so `ctrl` is always true there; on macOS Ctrl-click is a right-click, so
+`ctrl` is false). Shift or Alt asks to open the link somewhere other than usual,
+such as a new tab or a pane.
 `link.raw` keeps the original text or the OSC 8 destination. `link.path` is
 null for remote, unresolved or non-UTF-8 paths. Plain paths can carry a
 `:line` or `:line:column` suffix, exposed as optional 1-based `link.line` and

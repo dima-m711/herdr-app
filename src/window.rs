@@ -77,6 +77,10 @@ fn file(name: &str) -> PathBuf {
     mods::app_dir().join(name)
 }
 
+fn link_modifiers(held: gpui::Modifiers) -> serde_json::Value {
+    serde_json::json!({ "shift": held.shift, "ctrl": held.control, "alt": held.alt })
+}
+
 fn is_dark(a: gpui::WindowAppearance) -> bool {
     matches!(a, gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark)
 }
@@ -1866,7 +1870,7 @@ impl AppWindow {
             let (block, addr) = (id.clone(), address.clone());
             let sub = cx.subscribe_in(&view, window, move |this, _, ev: &TerminalEvent, window, cx| match ev {
                 TerminalEvent::Peek(address) => this.peek_terminal(address, window, cx),
-                TerminalEvent::Link(click, shift) => this.handle_link(&block, &addr, click, *shift, window, cx),
+                TerminalEvent::Link(click, held) => this.handle_link(&block, &addr, click, *held, window, cx),
                 TerminalEvent::TitleChanged => this.publish(cx),
                 TerminalEvent::ScrollChanged => {
                     mods::panes_scrolled();
@@ -2527,7 +2531,7 @@ impl AppWindow {
 
     // ---- core facts --------------------------------------------------------
 
-    fn handle_link(&mut self, block: &str, address: &str, click: &crate::links::Click, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_link(&mut self, block: &str, address: &str, click: &crate::links::Click, held: gpui::Modifiers, window: &mut Window, cx: &mut Context<Self>) {
         let pane = block.strip_suffix(SWAP).unwrap_or(block);
         let tab = self.model.tab_of(pane);
         let space = self.model.space_of(pane).or_else(|| self.model.active_space());
@@ -2550,7 +2554,7 @@ impl AppWindow {
                 let call = this.update_in(cx, |this, window, cx| {
                     this.link_errors.remove(name);
                     let dir = dir.ok_or_else(|| anyhow::anyhow!("no mod folder {name:?}"))?;
-                    let payload = json!({ "link": link, "source": source, "modifiers": { "shift": shift } });
+                    let payload = json!({ "link": link, "source": source, "modifiers": link_modifiers(held) });
                     Ok::<_, anyhow::Error>(mods::handle_link(name, &dir, &payload, window, cx))
                 });
                 async move {
@@ -6661,6 +6665,14 @@ fn reconcile_core_update_error(dismissed: &mut Option<String>, core: &crate::upd
 #[cfg(test)]
 mod tests {
     #[test]
+    fn link_handlers_see_shift_ctrl_and_alt() {
+        let held = gpui::Modifiers { alt: true, platform: true, ..Default::default() };
+        assert_eq!(super::link_modifiers(held), serde_json::json!({ "shift": false, "ctrl": false, "alt": true }));
+        let held = gpui::Modifiers { shift: true, control: true, ..Default::default() };
+        assert_eq!(super::link_modifiers(held), serde_json::json!({ "shift": true, "ctrl": true, "alt": false }));
+    }
+
+    #[test]
     fn wsl_reconnect_wait_shows_status_after_three_failures_and_caps_backoff() {
         use std::time::Duration;
         assert_eq!(super::reconnect_wait(Some("Ubuntu"), 0), (Duration::from_secs(1), None));
@@ -10133,7 +10145,7 @@ export default class Fixture extends View {
 
         view.update_in(cx, |this, window, cx| {
             let click = crate::links::Click { handlers: vec![("viewer".into(), json!("hang"))], native: None };
-            this.handle_link("mod", "t1", &click, false, window, cx);
+            this.handle_link("mod", "t1", &click, gpui::Modifiers::default(), window, cx);
         });
         cx.run_until_parked();
         cx.executor().advance_clock(Duration::from_secs(29));

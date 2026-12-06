@@ -527,8 +527,12 @@ export interface LinkClick {
     tab: string | null;
     space: string | null;
   };
-  /** `shift`: Shift was held with the click's Cmd (macOS) or Ctrl, asking to open it somewhere new, such as a new tab. */
-  modifiers: { shift: boolean };
+  /**
+   * Keys held with the click. A link click is Cmd-click on macOS and Ctrl-click elsewhere,
+   * so `ctrl` is always true off macOS and always false on macOS (where Ctrl-click is a
+   * right-click). Shift or Alt asks to open the link somewhere other than the usual place.
+   */
+  modifiers: { shift: boolean; ctrl: boolean; alt: boolean };
 }
 
 /** Signature of the named handleLink export from link.js. */
