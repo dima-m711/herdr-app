@@ -803,7 +803,10 @@ The main ones:
   terminal, or a mod pane), `pane.close {pane?}`,
   `pane.zoom {pane?}`, `pane.focus {pane | terminal}`, `pane.go {direction}`,
   `pane.swap {pane?, direction | target}`, `pane.rename {pane?, name}` ("": unnamed
-  again; `panes()[i].name`, kept with its tab), `pane.resize {direction, pane?, px?}` (moves
+  again; `panes()[i].name`, kept with its tab), `pane.title {pane, title?}` (what a mod
+  pane shows now, such as a page's title: its `panes()[i].title` in place of the mod's
+  name until the pane closes or the app quits; not saved, and a person's name still
+  comes first; no title: the mod's name again), `pane.resize {direction, pane?, px?}` (moves
   the nearest border along that axis by px, default 40, as a drag would; a keyboard
   resize mode is a mod that runs it on h/j/k/l).
   `pane.zoom` also makes the pane its tab's focused one (the tab isn't
@@ -1180,7 +1183,10 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `native_web(url, view, profile)`: with a view
   id the view stays the same when `url` changes (it goes there), the `web.*`
   commands drive it, and `shared("native_web:<view>")` is its `{url, title,
-  loading, progress, can_go_back, can_go_forward, zoom}`. `profile` (default
+  loading, progress, can_go_back, can_go_forward, zoom, icon}`; `icon` is the
+  site's icon as a 64px PNG under `cache/page-icons/` for `image()`, or null (an
+  http(s) page's comes over http(s) without cookies, a file's only from its own
+  folder; found by a script in an isolated content world). `profile` (default
   `default`, `temporary` keeps nothing) names its cookies and site data, kept
   apart for each app home (macOS 14). Popup windows open in place, other schemes
   (`mailto:`) go to the system, downloads go to ~/Downloads with a toast.

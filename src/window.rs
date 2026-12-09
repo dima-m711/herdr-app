@@ -519,6 +519,8 @@ pub struct AppWindow {
     /// Panes showing another terminal for now (pane → address), e.g. a sub-agent
     /// looked at in place of its parent. Not saved; the pane keeps its own.
     swapped: HashMap<String, String>,
+    /// What a mod pane's mod says it shows now (pane.title), in place of the mod's name. Not saved.
+    mod_titles: HashMap<String, String>,
     float_drag: Option<floats::FloatDrag>,
     pane_drag: Option<pane_drag::PaneDrag>,
     pane_grip_hover: Option<String>,
@@ -666,6 +668,7 @@ impl AppWindow {
             agent: None,
             agent_focused: None,
             swapped: HashMap::new(),
+            mod_titles: HashMap::new(),
             float_drag: None,
             pane_drag: None,
             pane_grip_hover: None,
@@ -2223,6 +2226,8 @@ impl AppWindow {
             self.track_launch_view();
         }
         self.sync_terminal_padding(cx);
+        let model = &self.model;
+        self.mod_titles.retain(|pane, _| model.tab_of(pane).is_some());
         let m = &self.model;
         let home = home();
         let spaces: Vec<Value> = m
@@ -2249,7 +2254,8 @@ impl AppWindow {
                     let zoomed = ctx.zoomed.as_deref() == Some(p.id.as_str());
                     // A mod pane: what it shows, no terminal.
                     if let Some(Content::Mod { name, .. }) = p.content() {
-                        panes.push(json!({ "pane": p.id, "terminal": null, "mod": name, "tab": ctx.id, "title": name, "name": p.title, "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id) }));
+                        let title = self.mod_titles.get(&p.id).unwrap_or(name);
+                        panes.push(json!({ "pane": p.id, "terminal": null, "mod": name, "tab": ctx.id, "title": title, "name": p.title, "focused": focused, "zoomed": zoomed, "movable": self.pane_movable(&p.id) }));
                         continue;
                     }
                     let Some(addr) = p.terminal() else { continue };
@@ -3761,6 +3767,18 @@ impl AppWindow {
                 };
                 let name = name.trim();
                 node.title = (!name.is_empty()).then(|| name.to_owned());
+            }
+            "pane.title" => {
+                let Some(pane) = Self::owned(a, "pane") else { return self.fail("pane.title needs pane") };
+                let shows_mod = self.model.tab_of(&pane).and_then(|c| c.root.find(&pane)).is_some_and(|n| matches!(n.content(), Some(Content::Mod { .. })));
+                if !shows_mod {
+                    return self.fail(format!("no mod pane {pane:?}"));
+                }
+                match mod_title(Self::arg(a, "title")) {
+                    Some(title) => self.mod_titles.insert(pane, title),
+                    None => self.mod_titles.remove(&pane),
+                };
+                self.publish_model(cx);
             }
             "tab.settle" | "tab.unsettle" => {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab") };
@@ -6161,6 +6179,13 @@ fn swap_by(args: &Value) -> Result<SwapBy<'_>, String> {
         (Some(dir @ ("left" | "right" | "up" | "down")), None) => Ok(SwapBy::Direction(dir)),
         (Some(dir), None) => Err(format!("pane.swap direction is left, right, up or down, not {dir:?}")),
     }
+}
+
+/// A mod pane's title from pane.title: one trimmed line of at most 200 characters; none clears it.
+fn mod_title(title: Option<&str>) -> Option<String> {
+    let line: String = title?.split(['\n', '\r']).next()?.chars().filter(|c| !c.is_control()).take(200).collect();
+    let line = line.trim();
+    (!line.is_empty()).then(|| line.to_owned())
 }
 
 fn needs_model_pane(name: &str, args: &Value) -> bool {
@@ -8750,6 +8775,54 @@ export default class extends View {
     #[test]
     fn panes_take_names() {
         in_own_process("pane_rename_names_and_clears");
+    }
+
+    #[test]
+    fn a_mod_pane_title_is_one_short_line() {
+        assert_eq!(super::mod_title(Some("  Example Domain  ")).as_deref(), Some("Example Domain"));
+        assert_eq!(super::mod_title(Some("first\nsecond")).as_deref(), Some("first"));
+        assert_eq!(super::mod_title(Some("a\u{7}b")).as_deref(), Some("ab"));
+        assert_eq!(super::mod_title(Some(&"x".repeat(300))).map(|t| t.len()), Some(200));
+        assert_eq!(super::mod_title(Some("   ")), None);
+        assert_eq!(super::mod_title(None), None);
+    }
+
+    #[test]
+    fn mod_panes_take_titles() {
+        in_own_process("mod_pane_title_shows_until_cleared_and_never_over_a_name");
+    }
+
+    #[gpui::test]
+    fn mod_pane_title_shows_until_cleared_and_never_over_a_name(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("mod_pane_title_shows_until_cleared_and_never_over_a_name") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({
+            "id": "root", "type": "block", "content": { "tab": "active" }
+        }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
+            let page = super::Node::block("m1", super::Content::Mod { name: "harc-web".into(), props: json!({}) });
+            assert!(this.model.split_with("p1", super::Axis::Row, page));
+            this.documents.entry(String::new()).or_default().available = true;
+            this.sync(window, cx);
+            let shown = || crate::mods::published_panes().as_array().unwrap().iter().find(|p| p["pane"] == "m1").cloned().unwrap();
+            assert_eq!(shown()["title"], "harc-web");
+            let r = this.run_as("pane.title", json!({ "pane": "m1", "title": "Example Domain" }), false, window, cx);
+            assert!(r.get("error").is_none(), "{r}");
+            assert_eq!(shown()["title"], "Example Domain");
+            assert!(this.run_as("pane.rename", json!({ "pane": "m1", "name": "docs" }), false, window, cx).get("error").is_none());
+            assert_eq!(shown()["name"], "docs", "the person's name stays, for headers to show first");
+            assert_eq!(shown()["title"], "Example Domain");
+            assert!(this.run_as("pane.title", json!({ "pane": "m1" }), false, window, cx).get("error").is_none());
+            assert_eq!(shown()["title"], "harc-web", "no title: the mod's name again");
+            assert!(this.run_as("pane.title", json!({ "pane": "p1", "title": "x" }), false, window, cx).get("error").is_some(), "a terminal pane keeps its own title");
+            assert!(this.run_as("pane.title", json!({ "title": "x" }), false, window, cx).get("error").is_some(), "needs a pane");
+            this.run_as("pane.title", json!({ "pane": "m1", "title": "Again" }), false, window, cx);
+            this.run_as("pane.close", json!({ "pane": "m1" }), false, window, cx);
+            assert!(this.mod_titles.is_empty(), "a closed pane's title goes");
+        }));
     }
 
     #[gpui::test]

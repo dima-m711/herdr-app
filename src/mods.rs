@@ -857,6 +857,11 @@ pub fn publish_pane_program_background(pane: &str, color: Option<crate::vt::Rgb>
 pub fn publish_panes(v: Value) -> bool {
     publish("panes", |s| (std::mem::replace(&mut s.panes, v.clone()), v))
 }
+
+#[cfg(test)]
+pub fn published_panes() -> Value {
+    SNAPSHOT.with_borrow(|s| s.panes.clone())
+}
 pub fn publish_terminals(mut v: Value) -> bool {
     publish("terminals", |s| {
         let selections: HashMap<_, _> = s.terminals.as_array().into_iter().flatten()

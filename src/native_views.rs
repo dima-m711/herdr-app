@@ -284,7 +284,7 @@ pub fn components() -> FrozenComponentRegistry {
                     },
                 )])
                 .with_documentation(
-                    "An http(s) page, or a local file (`file:///…`, which may read the files in its folder), in a system web view, composited beneath Herdr's own drawing: popups cover it, and it takes its own pointer and keyboard input. With a `view` id it keeps its identity when `url` changes (it goes there), `web.go`/`web.back`/`web.forward`/`web.reload`/`web.stop`/`web.zoom`/`web.find` drive it, and `shared(\"native_web:<view>\")` is its {url, title, loading, progress, can_go_back, can_go_forward, zoom}. `profile` names its website data (default `default`; `temporary` keeps none). Pages open in place of popup windows, other schemes go to the system, files open only when the mod asks for them, downloads go to ~/Downloads. macOS only; needs `native_views: true` in settings.json. Fills its parent unless sized.",
+                    "An http(s) page, or a local file (`file:///…`, which may read the files in its folder), in a system web view, composited beneath Herdr's own drawing: popups cover it, and it takes its own pointer and keyboard input. With a `view` id it keeps its identity when `url` changes (it goes there), `web.go`/`web.back`/`web.forward`/`web.reload`/`web.stop`/`web.zoom`/`web.find` drive it, and `shared(\"native_web:<view>\")` is its {url, title, loading, progress, can_go_back, can_go_forward, zoom, icon} (`icon`: the site's icon as a PNG path for `image()`, or null; an http(s) page's comes over http(s), a file's from its own folder). `profile` names its website data (default `default`; `temporary` keeps none). Pages open in place of popup windows, other schemes go to the system, files open only when the mod asks for them, downloads go to ~/Downloads. macOS only; needs `native_views: true` in settings.json. Fills its parent unless sized.",
                 ),
         )
         .expect("NativeWeb registers");
@@ -426,7 +426,9 @@ mod mac {
             });
             if unheld {
                 tracing::debug!("native view detached: {key}");
-                slots.remove(key);
+                if let Some(page) = slots.remove(key).and_then(|slot| slot.web) {
+                    crate::page_icons::Icons::shared().forget(page.id());
+                }
             }
         });
     }
@@ -478,6 +480,10 @@ mod mac {
         impl Page {
             pub(in super::super) fn delegate(&self) -> Retained<Delegate> {
                 self.delegate.clone()
+            }
+
+            pub(in super::super) fn id(&self) -> &str {
+                &self.id
             }
         }
 
@@ -568,6 +574,11 @@ mod mac {
                     decide.call((0,));
                 }
 
+                #[unsafe(method(webView:didFinishNavigation:))]
+                fn navigation_finished(&self, view: &AnyObject, _navigation: *mut AnyObject) {
+                    find_icon(view, &self.ivars().id);
+                }
+
                 #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
                 fn navigation_response(&self, _view: &AnyObject, response: &AnyObject, decide: &DynBlock<dyn Fn(isize)>) {
                     // SAFETY: a WKNavigationResponse WebKit passed.
@@ -644,6 +655,35 @@ mod mac {
                 });
                 // SAFETY: NSObject's init is its designated initializer.
                 unsafe { msg_send![super(this), init] }
+            }
+        }
+
+        /// Lists the page's icon links from an isolated content world, where the page's own scripts
+        /// can neither see nor change what runs, and hands them to the icon cache.
+        fn find_icon(view: &AnyObject, id: &str) {
+            let worlds = objc2::runtime::AnyClass::get(c"WKContentWorld");
+            let Some(worlds) = worlds.filter(|_| responds(view, objc2::sel!(evaluateJavaScript:inFrame:inContentWorld:completionHandler:))) else { return };
+            let id = id.to_owned();
+            // SAFETY: the web view WebKit passed, retained for the reply.
+            let shown: Retained<AnyObject> = unsafe { Retained::retain(view as *const AnyObject as *mut AnyObject) }.expect("a live view");
+            let reply = block2::RcBlock::new(move |result: *mut AnyObject, _error: *mut AnyObject| {
+                // SAFETY: WebKit's reply on the main thread: the script's value (a string) or nil, and the live view.
+                let (links, page) = unsafe {
+                    let string: bool = !result.is_null() && msg_send![result, isKindOfClass: class!(NSString)];
+                    let links = if string { Some((*(result as *const NSString)).to_string()) } else { None };
+                    let address: *mut AnyObject = msg_send![&*shown, URL];
+                    (links, if address.is_null() { None } else { text(msg_send![address, absoluteString]) })
+                };
+                if let (Some(links), Some(page)) = (links, page) {
+                    crate::page_icons::Icons::shared().found(&id, &page, &links);
+                }
+            });
+            let script = NSString::from_str(crate::page_icons::SCRIPT);
+            // SAFETY: plain WebKit calls on the main thread; a nil frame is the main frame.
+            unsafe {
+                let world: *mut AnyObject = msg_send![worlds, defaultClientWorld];
+                let frame: *mut AnyObject = std::ptr::null_mut();
+                let _: () = msg_send![view, evaluateJavaScript: &*script, inFrame: frame, inContentWorld: world, completionHandler: &*reply];
             }
         }
 
@@ -808,7 +848,7 @@ mod mac {
             }
         }
 
-        fn state(view: &AnyObject) -> Value {
+        fn state(id: &str, view: &AnyObject) -> Value {
             // SAFETY: plain WebKit getters on the main thread.
             unsafe {
                 let address: *mut AnyObject = msg_send![view, URL];
@@ -818,6 +858,7 @@ mod mac {
                 let forward: bool = msg_send![view, canGoForward];
                 let zoom: f64 = msg_send![view, pageZoom];
                 let address = if address.is_null() { None } else { text(msg_send![address, absoluteString]) };
+                let icon = crate::page_icons::Icons::shared().icon(id, address.as_deref());
                 json!({
                     "url": address,
                     "title": text(msg_send![view, title]),
@@ -826,6 +867,7 @@ mod mac {
                     "can_go_back": back,
                     "can_go_forward": forward,
                     "zoom": zoom,
+                    "icon": icon,
                 })
             }
         }
@@ -855,11 +897,11 @@ mod mac {
         fn publish_changes() -> bool {
             let Some(pages) = SLOTS.with(|slots| {
                 let slots = slots.try_borrow().ok()?;
-                Some(slots.iter().filter(|(_, slot)| slot.web.is_some()).map(|(key, slot)| (key.clone(), slot.view.clone())).collect::<Vec<_>>())
+                Some(slots.iter().filter_map(|(key, slot)| Some((key.clone(), slot.web.as_ref()?.id.clone(), slot.view.clone()))).collect::<Vec<_>>())
             }) else {
                 return true;
             };
-            let states: Vec<_> = pages.iter().map(|(key, view)| (key.clone(), state(view))).collect();
+            let states: Vec<_> = pages.iter().map(|(key, id, view)| (key.clone(), state(id, view))).collect();
             let changes: Vec<_> = SLOTS.with(|slots| {
                 let Ok(slots) = slots.try_borrow() else { return Vec::new() };
                 states

@@ -25,6 +25,7 @@ mod macos;
 mod macos_check;
 mod mods;
 mod native_views;
+mod page_icons;
 mod mod_files;
 mod process_cwd;
 mod programs;
