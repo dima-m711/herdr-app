@@ -1,6 +1,7 @@
 //! Native views as mod elements: macOS only, and off unless settings.json sets `native_views`.
 //!
-//! - `native_web(url, view?, profile?)`: a system web view on an http(s) page. With a `view` id the
+//! - `native_web(url, view?, profile?)`: a system web view on an http(s) page or a local file
+//!   (`file:///…`, which may read the files beside it). With a `view` id the
 //!   view keeps its identity when `url` changes (it navigates there), the `web.*` commands drive it,
 //!   and its state is the shared value `native_web:<view>`. Its website data is the named profile's
 //!   (`default` unless given; `temporary` keeps nothing), kept apart for each app home.
@@ -86,12 +87,38 @@ fn enabled() -> bool {
     crate::settings::get().native_views || (crate::mods::checking() && crate::settings::load_person().is_ok_and(|person| person.native_views))
 }
 
-/// The same reach `fetch` has: pages over http(s), nothing local.
+/// Pages over http(s), or a local file the mod names (`file:///` and an absolute path).
 fn web_address(url: &str) -> Result<String, String> {
-    if url.starts_with("https://") || url.starts_with("http://") {
+    if url.starts_with("https://") || url.starts_with("http://") || (url.starts_with("file:///") && url.len() > 8) {
         Ok(url.to_owned())
     } else {
-        Err("native_web shows http(s) pages only".into())
+        Err("native_web shows http(s) pages and file:/// files only".into())
+    }
+}
+
+fn without_fragment(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
+/// What a web view does with a navigation to a URL with this scheme.
+#[derive(Debug, PartialEq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum Navigation {
+    Allow,
+    Cancel,
+    System,
+}
+
+/// A file opens only when the mod asked for it (`asked`), as a jump within the file shown
+/// (`same_page`), or by back, forward or reload (`kind` 2 or 3, WKNavigationType) to a file
+/// the mod opened in this view before (`opened`). Pages never reach files by themselves.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn navigation(scheme: &str, kind: isize, asked: bool, opened: bool, same_page: bool) -> Navigation {
+    match scheme {
+        "http" | "https" | "about" | "data" | "blob" | "" => Navigation::Allow,
+        "file" if asked || same_page || (opened && matches!(kind, 2 | 3)) => Navigation::Allow,
+        "file" => Navigation::Cancel,
+        _ => Navigation::System,
     }
 }
 
@@ -257,7 +284,7 @@ pub fn components() -> FrozenComponentRegistry {
                     },
                 )])
                 .with_documentation(
-                    "An http(s) page in a system web view, composited beneath Herdr's own drawing: popups cover it, and it takes its own pointer and keyboard input. With a `view` id it keeps its identity when `url` changes (it goes there), `web.go`/`web.back`/`web.forward`/`web.reload`/`web.stop`/`web.zoom`/`web.find` drive it, and `shared(\"native_web:<view>\")` is its {url, title, loading, progress, can_go_back, can_go_forward, zoom}. `profile` names its website data (default `default`; `temporary` keeps none). Pages open in place of popup windows, other schemes go to the system, downloads go to ~/Downloads. macOS only; needs `native_views: true` in settings.json. Fills its parent unless sized.",
+                    "An http(s) page, or a local file (`file:///…`, which may read the files in its folder), in a system web view, composited beneath Herdr's own drawing: popups cover it, and it takes its own pointer and keyboard input. With a `view` id it keeps its identity when `url` changes (it goes there), `web.go`/`web.back`/`web.forward`/`web.reload`/`web.stop`/`web.zoom`/`web.find` drive it, and `shared(\"native_web:<view>\")` is its {url, title, loading, progress, can_go_back, can_go_forward, zoom}. `profile` names its website data (default `default`; `temporary` keeps none). Pages open in place of popup windows, other schemes go to the system, files open only when the mod asks for them, downloads go to ~/Downloads. macOS only; needs `native_views: true` in settings.json. Fills its parent unless sized.",
                 ),
         )
         .expect("NativeWeb registers");
@@ -419,9 +446,13 @@ mod mac {
     }
 
     pub(super) fn run(key: &str, action: Action) -> Result<(), String> {
-        let view = SLOTS.with(|slots| slots.try_borrow().ok()?.get(key).filter(|slot| slot.web.is_some()).map(|slot| slot.view.clone()));
-        let view = view.ok_or_else(|| format!("no web view {}", key.trim_start_matches("web:")))?;
-        web::act(&view, action);
+        let found = SLOTS.with(|slots| {
+            let slots = slots.try_borrow().ok()?;
+            let slot = slots.get(key)?;
+            Some((slot.view.clone(), slot.web.as_ref()?.delegate()))
+        });
+        let (view, delegate) = found.ok_or_else(|| format!("no web view {}", key.trim_start_matches("web:")))?;
+        web::act(&view, &delegate, action);
         Ok(())
     }
 
@@ -429,19 +460,25 @@ mod mac {
     /// decides about popups, other schemes and downloads, and the state published for the mod.
     pub(super) mod web {
         use super::SLOTS;
-        use crate::native_views::{Action, Latest, TEMPORARY, Web, download_path, next_zoom, profile_uuid, state_key};
+        use crate::native_views::{Action, Latest, Navigation, TEMPORARY, Web, download_path, navigation, next_zoom, profile_uuid, state_key, without_fragment};
         use block2::DynBlock;
         use gpui::App;
         use objc2::{AnyThread, DefinedClass, class, define_class, msg_send, rc::Retained, runtime::{AnyObject, NSObject}};
         use objc2_foundation::NSString;
         use serde_json::{Value, json};
-        use std::{cell::{Cell, RefCell}, collections::HashMap, path::PathBuf, time::Duration};
+        use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet}, path::PathBuf, time::Duration};
 
         pub(in super::super) struct Page {
             id: String,
             requested: Latest,
             published: Latest,
-            _delegate: Retained<Delegate>,
+            delegate: Retained<Delegate>,
+        }
+
+        impl Page {
+            pub(in super::super) fn delegate(&self) -> Retained<Delegate> {
+                self.delegate.clone()
+            }
         }
 
         #[repr(C)]
@@ -464,6 +501,10 @@ mod mac {
         pub(in super::super) struct DelegateState {
             id: String,
             downloads: RefCell<HashMap<usize, PathBuf>>,
+            /// The file the mod asked for last, until its navigation starts.
+            asked: RefCell<Option<String>>,
+            /// Every file the mod opened in this view, which back, forward and reload may reach again.
+            opened: RefCell<HashSet<String>>,
         }
 
         define_class!(
@@ -474,7 +515,7 @@ mod mac {
 
             impl Delegate {
                 #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
-                fn navigation_action(&self, _view: &AnyObject, action: &AnyObject, decide: &DynBlock<dyn Fn(isize)>) {
+                fn navigation_action(&self, view: &AnyObject, action: &AnyObject, decide: &DynBlock<dyn Fn(isize)>) {
                     // SAFETY: a WKNavigationAction WebKit passed.
                     let download = unsafe { responds(action, objc2::sel!(shouldPerformDownload)) && msg_send![action, shouldPerformDownload] };
                     if download {
@@ -487,8 +528,37 @@ mod mac {
                     };
                     // SAFETY: a live NSURL or nil.
                     let scheme = if url.is_null() { String::new() } else { text(unsafe { msg_send![url, scheme] }).unwrap_or_default().to_ascii_lowercase() };
-                    if url.is_null() || matches!(scheme.as_str(), "http" | "https" | "about" | "data" | "blob" | "") {
-                        return decide.call((1,));
+                    let decision = if url.is_null() {
+                        Navigation::Allow
+                    } else if scheme == "file" {
+                        // SAFETY: a live NSURL, the action's WKNavigationType, and the web view's own URL.
+                        let (address, kind, shown): (String, isize, Option<String>) = unsafe {
+                            let shown: *mut AnyObject = msg_send![view, URL];
+                            let shown = if shown.is_null() { None } else { text(msg_send![shown, absoluteString]) };
+                            let kind: isize = msg_send![action, navigationType];
+                            (text(msg_send![url, absoluteString]).unwrap_or_default(), kind, shown)
+                        };
+                        let page = without_fragment(&address).to_owned();
+                        let asked = self.ivars().asked.try_borrow_mut().is_ok_and(|mut asked| {
+                            let matched = asked.as_deref() == Some(page.as_str());
+                            if matched {
+                                *asked = None;
+                            }
+                            matched
+                        });
+                        let opened = self.ivars().opened.try_borrow().is_ok_and(|opened| opened.contains(&page));
+                        let same_page = address.contains('#') && shown.as_deref().map(without_fragment) == Some(page.as_str());
+                        navigation(&scheme, kind, asked, opened, same_page)
+                    } else {
+                        navigation(&scheme, 0, false, false, false)
+                    };
+                    match decision {
+                        Navigation::Allow => return decide.call((1,)),
+                        Navigation::Cancel => {
+                            tracing::debug!("native web {}: a file the mod did not ask for stays closed", self.ivars().id);
+                            return decide.call((0,));
+                        }
+                        Navigation::System => {}
                     }
                     // SAFETY: a live NSURL; NSWorkspace opens it with the app that takes the scheme.
                     let _: bool = unsafe {
@@ -566,7 +636,12 @@ mod mac {
 
         impl Delegate {
             fn new(id: String) -> Retained<Self> {
-                let this = Self::alloc().set_ivars(DelegateState { id, downloads: RefCell::new(HashMap::new()) });
+                let this = Self::alloc().set_ivars(DelegateState {
+                    id,
+                    downloads: RefCell::new(HashMap::new()),
+                    asked: RefCell::new(None),
+                    opened: RefCell::new(HashSet::new()),
+                });
                 // SAFETY: NSObject's init is its designated initializer.
                 unsafe { msg_send![super(this), init] }
             }
@@ -600,12 +675,29 @@ mod mac {
             Ok(url)
         }
 
-        fn load(view: &AnyObject, address: &str) -> anyhow::Result<()> {
+        /// A file URL loads with read access to its folder, so the files beside it (styles,
+        /// scripts, images) load too; a request would reach the file alone.
+        fn load(view: &AnyObject, delegate: &Delegate, address: &str) -> anyhow::Result<()> {
             let url = url(address)?;
-            // SAFETY: plain WebKit calls on the main thread.
+            // SAFETY: plain Foundation and WebKit calls on the main thread with a live NSURL.
             unsafe {
-                let request: *mut AnyObject = msg_send![class!(NSURLRequest), requestWithURL: url];
-                let _: *mut AnyObject = msg_send![view, loadRequest: request];
+                let file: bool = msg_send![url, isFileURL];
+                if file {
+                    let page = text(msg_send![url, absoluteString]).unwrap_or_default();
+                    let page = without_fragment(&page).to_owned();
+                    if let Ok(mut opened) = delegate.ivars().opened.try_borrow_mut() {
+                        opened.insert(page.clone());
+                    }
+                    if let Ok(mut asked) = delegate.ivars().asked.try_borrow_mut() {
+                        *asked = Some(page);
+                    }
+                    let folder: *mut AnyObject = msg_send![url, URLByDeletingLastPathComponent];
+                    anyhow::ensure!(!folder.is_null(), "no folder for {address}");
+                    let _: *mut AnyObject = msg_send![view, loadFileURL: url, allowingReadAccessToURL: folder];
+                } else {
+                    let request: *mut AnyObject = msg_send![class!(NSURLRequest), requestWithURL: url];
+                    let _: *mut AnyObject = msg_send![view, loadRequest: request];
+                }
             }
             Ok(())
         }
@@ -633,7 +725,7 @@ mod mac {
 
         pub(in super::super) fn make(page: &Web) -> anyhow::Result<(Retained<AnyObject>, Retained<Delegate>)> {
             let class = objc2::runtime::AnyClass::get(c"WKWebView").ok_or_else(|| anyhow::anyhow!("WebKit is not available"))?;
-            let first = url(&page.url)?;
+            url(&page.url)?;
             let delegate = Delegate::new(page.id().to_owned());
             // SAFETY: plain WebKit calls on the main thread; the view keeps its delegates weakly and
             // the page keeps the delegate.
@@ -647,10 +739,9 @@ mod mac {
                 let _: () = msg_send![&*view, setAllowsMagnification: true];
                 let _: () = msg_send![&*view, setNavigationDelegate: &*delegate];
                 let _: () = msg_send![&*view, setUIDelegate: &*delegate];
-                let request: *mut AnyObject = msg_send![class!(NSURLRequest), requestWithURL: first];
-                let _: *mut AnyObject = msg_send![&*view, loadRequest: request];
                 view
             };
+            load(&view, &delegate, &page.url)?;
             Ok((view, delegate))
         }
 
@@ -662,7 +753,7 @@ mod mac {
                     return tracing::warn!("native web {}: busy, its state is not published", page.id());
                 };
                 if let Some(slot) = slots.get_mut(key) {
-                    slot.web = Some(Page { id: page.id().to_owned(), requested: Latest::new(json!(page.url)), published: Latest::new(Value::Null), _delegate: delegate });
+                    slot.web = Some(Page { id: page.id().to_owned(), requested: Latest::new(json!(page.url)), published: Latest::new(Value::Null), delegate });
                 }
             });
         }
@@ -672,21 +763,22 @@ mod mac {
             let view = SLOTS.with(|slots| {
                 let slots = slots.try_borrow().ok()?;
                 let slot = slots.get(key)?;
-                slot.web.as_ref()?.requested.update(json!(address)).then(|| slot.view.clone())
+                let page = slot.web.as_ref()?;
+                page.requested.update(json!(address)).then(|| (slot.view.clone(), page.delegate()))
             });
-            if let Some(view) = view
-                && let Err(error) = load(&view, address)
+            if let Some((view, delegate)) = view
+                && let Err(error) = load(&view, &delegate, address)
             {
                 tracing::warn!("native web: {error}");
             }
         }
 
-        pub(in super::super) fn act(view: &AnyObject, action: Action) {
+        pub(in super::super) fn act(view: &AnyObject, delegate: &Delegate, action: Action) {
             // SAFETY: plain WebKit calls on the main thread on a live web view.
             unsafe {
                 match action {
                     Action::Go(address) => {
-                        if let Err(error) = load(view, &address) {
+                        if let Err(error) = load(view, delegate, &address) {
                             tracing::warn!("native web: {error}");
                         }
                     }
@@ -990,12 +1082,28 @@ mod tests {
     #[test]
     fn a_web_view_takes_pages_and_a_surface_takes_a_short_name() {
         assert!(web_address("https://example.com/a").is_ok());
-        for refused in ["file:///etc/hosts", "javascript:alert(1)", "example.com", ""] {
+        assert!(web_address("file:///Users/me/plan.html").is_ok());
+        for refused in ["file://host/plan.html", "file:///", "file:plan.html", "/Users/me/plan.html", "javascript:alert(1)", "example.com", ""] {
             assert!(web_address(refused).is_err(), "{refused:?} was taken");
         }
         assert!(surface_name("cad:dock").is_ok());
         assert!(surface_name("").is_err());
         assert!(surface_name(&"n".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn a_page_reaches_a_file_only_when_the_mod_asked_for_it() {
+        assert_eq!(navigation("https", 0, false, false, false), Navigation::Allow);
+        assert_eq!(navigation("mailto", 0, false, false, false), Navigation::System);
+        assert_eq!(navigation("file", -1, true, true, false), Navigation::Allow, "the mod's own load");
+        assert_eq!(navigation("file", 0, false, false, false), Navigation::Cancel, "a link from a page");
+        assert_eq!(navigation("file", -1, false, true, false), Navigation::Cancel, "a script going back to an opened file");
+        assert_eq!(navigation("file", 0, false, true, true), Navigation::Allow, "a jump within the file");
+        assert_eq!(navigation("file", 2, false, true, false), Navigation::Allow, "back to an opened file");
+        assert_eq!(navigation("file", 3, false, true, false), Navigation::Allow, "reload");
+        assert_eq!(navigation("file", 2, false, false, false), Navigation::Cancel, "back to a file it never opened");
+        assert_eq!(without_fragment("file:///a/b.html#top"), "file:///a/b.html");
+        assert_eq!(parse_command("web.go", &serde_json::json!({"view": "t3", "url": "file:///a/b.html"})), Ok(("t3".into(), Action::Go("file:///a/b.html".into()))));
     }
 
     #[test]
@@ -1070,7 +1178,7 @@ mod tests {
         let parse = |name: &str, args: serde_json::Value| parse_command(name, &args);
         assert_eq!(parse("web.back", json!({"view": "t3"})), Ok(("t3".into(), Action::Back)));
         assert_eq!(parse("web.go", json!({"view": "t3", "url": "https://b.test/"})), Ok(("t3".into(), Action::Go("https://b.test/".into()))));
-        assert!(parse("web.go", json!({"view": "t3", "url": "file:///etc/hosts"})).is_err());
+        assert!(parse("web.go", json!({"view": "t3", "url": "javascript:alert(1)"})).is_err());
         assert_eq!(parse("web.zoom", json!({"view": "t3"})), Ok(("t3".into(), Action::Zoom(1))));
         assert_eq!(parse("web.zoom", json!({"view": "t3", "by": -3})), Ok(("t3".into(), Action::Zoom(-1))));
         assert_eq!(parse("web.zoom", json!({"view": "t3", "by": 0})), Ok(("t3".into(), Action::Zoom(0))));

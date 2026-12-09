@@ -1173,7 +1173,11 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
 - Native views (macOS only, off unless settings.json has `"native_views": true`):
   `import { native_web, native_surface } from "gpui-component"`.
   `native_web("https://…")` shows a page in a system web view, which takes its
-  own pointer and keyboard input. `native_web(url, view, profile)`: with a view
+  own pointer and keyboard input; `native_web("file:///…/page.html")` shows a
+  local file, which may read the files in its folder (styles, scripts, images).
+  Files open only when the mod asks: a page's links, scripts and frames never
+  reach one (back, forward and reload return to files the mod opened).
+  `native_web(url, view, profile)`: with a view
   id the view stays the same when `url` changes (it goes there), the `web.*`
   commands drive it, and `shared("native_web:<view>")` is its `{url, title,
   loading, progress, can_go_back, can_go_forward, zoom}`. `profile` (default

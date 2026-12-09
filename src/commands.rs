@@ -112,7 +112,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("app.hide", &[], "Hide the app (macOS)."),
     cmd("app.hide_others", &[], "Hide other apps (macOS)."),
     cmd("app.show_all", &[], "Show all apps (macOS)."),
-    cmd("web.go", &[req("view"), req("url")], "Take a mod's web view (native_web with that view id) to an http(s) page."),
+    cmd("web.go", &[req("view"), req("url")], "Take a mod's web view (native_web with that view id) to an http(s) page or a file:/// file."),
     cmd("web.back", &[req("view")], "Go back in a mod's web view."),
     cmd("web.forward", &[req("view")], "Go forward in a mod's web view."),
     cmd("web.reload", &[req("view")], "Reload a mod's web view."),
