@@ -392,8 +392,29 @@ impl Model {
 
     /// Moves a pane to another tab of the same machine, beside `target` on `edge`, or to
     /// a tab of its own right after its tab (no target). Its terminal or mod keeps running
-    /// and its id stays; a tab it leaves empty closes. Returns the tab it is in now.
+    /// and its id stays; a tab it leaves empty closes. The row or column it lands in shares
+    /// its space evenly, so panes laid out one by one end up equal. Returns its tab now.
     pub fn place_pane(&mut self, source: &str, target: Option<&str>, edge: crate::layout::Edge, new_tab: &str) -> Result<String, String> {
+        let tab = self.place_pane_unevenly(source, target, edge, new_tab)?;
+        self.even_out(source);
+        Ok(tab)
+    }
+
+    /// Gives the children of a pane's row or column equal shares of their weighted space;
+    /// fixed-size (px) children keep their size.
+    fn even_out(&mut self, pane: &str) {
+        use crate::layout::Size;
+        let Some(tab) = self.tab_of(pane).map(|c| c.id.clone()) else { return };
+        let Some(parent) = self.tab(&tab).and_then(|c| c.root.parent_of(pane)).map(|p| p.id.clone()) else { return };
+        let Some(children) = self.tab_mut(&tab).and_then(|c| c.root.find_mut(&parent)).and_then(|p| p.children_mut()) else { return };
+        let weighted: Vec<usize> = (0..children.len()).filter(|&i| !matches!(children[i].size, Some(Size::Px { .. }))).collect();
+        let total: f32 = weighted.iter().map(|&i| match children[i].size { Some(Size::Weight { weight }) => weight, _ => 1.0 }).sum();
+        for &i in &weighted {
+            children[i].size = Some(Size::Weight { weight: total / weighted.len() as f32 });
+        }
+    }
+
+    fn place_pane_unevenly(&mut self, source: &str, target: Option<&str>, edge: crate::layout::Edge, new_tab: &str) -> Result<String, String> {
         let is_pane = |m: &Model, id: &str| m.tab_of(id).and_then(|c| c.root.find(id)).is_some_and(Node::is_pane);
         if !is_pane(self, source) {
             return Err(format!("no pane {source:?}"));
@@ -1026,6 +1047,40 @@ mod tests {
         m.space_mut("p2").unwrap().machine = Some("box".into());
         assert!(m.place_pane("x1", Some("x9"), Edge::Right, "n3").is_err(), "never to another machine");
         assert_eq!(m.address_of("x1").as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn laying_panes_out_one_by_one_with_place_pane_leaves_them_equal_either_way() {
+        use crate::layout::{Edge, Size};
+        let mut m = model_with_one();
+        m.split("x1", Axis::Row, "x2", "t2");
+        m.split("x2", Axis::Row, "x3", "t3");
+        let shape = |m: &Model| {
+            let root = &m.tab("c1").unwrap().root;
+            let parent = root.parent_of("x1").unwrap();
+            let ids: Vec<String> = parent.children().iter().map(|n| n.id.clone()).collect();
+            let weights: Vec<f32> = parent.children().iter().map(|n| match n.size { Some(Size::Weight { weight }) => weight, _ => 1.0 }).collect();
+            (parent.axis(), ids, weights)
+        };
+        let equal = |w: &[f32]| w.iter().all(|x| (x - w[0]).abs() < 1e-6);
+        for (edge, axis) in [(Edge::Bottom, Axis::Column), (Edge::Right, Axis::Row), (Edge::Bottom, Axis::Column)] {
+            m.place_pane("x2", Some("x1"), edge, "n").unwrap();
+            m.place_pane("x3", Some("x2"), edge, "n").unwrap();
+            let (got, ids, weights) = shape(&m);
+            assert_eq!(got, Some(axis));
+            assert_eq!(ids, ["x1", "x2", "x3"]);
+            assert!(equal(&weights), "{edge:?}: {weights:?}");
+        }
+
+        let c = m.tab_mut("c1").unwrap();
+        let col = c.root.parent_of("x1").unwrap().id.clone();
+        c.root.find_mut(&col).unwrap().children_mut().unwrap()[0].size = Some(Size::Px { px: 120. });
+        m.add_tab("p1", Tab::new("c2", "", "x4", "t4"));
+        m.place_pane("x4", Some("x3"), Edge::Bottom, "n").unwrap();
+        let parent = m.tab("c1").unwrap().root.parent_of("x4").unwrap();
+        assert_eq!(parent.children()[0].size, Some(Size::Px { px: 120. }), "a fixed-size pane keeps its size");
+        let rest: Vec<f32> = parent.children()[1..].iter().map(|n| match n.size { Some(Size::Weight { weight }) => weight, _ => 1.0 }).collect();
+        assert!(equal(&rest), "{rest:?}");
     }
 
     #[test]

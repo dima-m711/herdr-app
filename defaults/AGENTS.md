@@ -823,8 +823,10 @@ The main ones:
   `pane.move {pane, target?, edge?}` moves a pane across tabs: beside `target` (a pane
   of any tab on the same machine) on its `edge` ("left", "right" by default, "top" or
   "bottom"), or with no target into a tab of its own right after its tab. Its terminal
-  or mod keeps running and its pane id stays; a tab it leaves empty closes. The pane is
-  focused and its tab selected; the answer is `{tab}`.
+  or mod keeps running and its pane id stays; a tab it leaves empty closes. The row or
+  column it lands in shares its space evenly (fixed-size panes keep theirs), so panes
+  laid out one by one end up equal. The pane is focused and its tab selected; the
+  answer is `{tab}`.
   `pane.focus {terminal}` prefers the first visible layout terminal block showing that
   address, then its model pane. Clicking a terminal block focuses it too.
   While a layout terminal block is focused, implicit split/close/zoom/go/swap and
