@@ -820,6 +820,11 @@ The main ones:
   `pane.swap {target}` trades the places of `pane` (default: the focused one) and
   `target`, another pane of the same tab; give `direction` or `target`, not both.
   A swap moves panes, not focus: the focused pane stays focused in its new place.
+  `pane.move {pane, target?, edge?}` moves a pane across tabs: beside `target` (a pane
+  of any tab on the same machine) on its `edge` ("left", "right" by default, "top" or
+  "bottom"), or with no target into a tab of its own right after its tab. Its terminal
+  or mod keeps running and its pane id stays; a tab it leaves empty closes. The pane is
+  focused and its tab selected; the answer is `{tab}`.
   `pane.focus {terminal}` prefers the first visible layout terminal block showing that
   address, then its model pane. Clicking a terminal block focuses it too.
   While a layout terminal block is focused, implicit split/close/zoom/go/swap and

@@ -3558,7 +3558,7 @@ impl AppWindow {
             if !args.is_object() { args = json!({}); }
             args["machine"] = json!(machine);
         }
-        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park") {
+        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "pane.move" | "pane.rename" | "pane.resize" | "terminal.keep" | "terminal.park") {
             let node = ["id", "space", "pane"].into_iter().find_map(|k| Self::arg(&args, k));
             let target = node.and_then(|id| self.model.space(id).or_else(|| self.model.space_of(id))).or_else(|| self.model.active_space());
             let machine = if name == "space.new" { Self::arg(&args, "machine") }
@@ -3895,6 +3895,21 @@ impl AppWindow {
                 if let Err(e) = r {
                     return self.fail(e);
                 }
+            }
+            "pane.move" => {
+                use crate::layout::Edge;
+                let Some(pane) = Self::owned(a, "pane") else { return self.fail("pane.move needs pane") };
+                let edge = match Self::arg(a, "edge").unwrap_or("right") {
+                    "left" => Edge::Left,
+                    "right" => Edge::Right,
+                    "top" => Edge::Top,
+                    "bottom" => Edge::Bottom,
+                    other => return self.fail(format!("pane.move edge is \"left\", \"right\", \"top\" or \"bottom\", not {other:?}")),
+                };
+                let machine = self.model.space_of(&pane).and_then(|s| s.machine.clone());
+                let new_tab = self.model.fresh_id_on("tb", machine.as_deref());
+                let r = self.model.place_pane(&pane, Self::arg(a, "target"), edge, &new_tab);
+                self.answer(r.map(|tab| json!({ "tab": tab })));
             }
             // ---- terminals
             "terminal.keep" => {

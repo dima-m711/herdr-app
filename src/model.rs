@@ -390,6 +390,64 @@ impl Model {
         true
     }
 
+    /// Moves a pane to another tab of the same machine, beside `target` on `edge`, or to
+    /// a tab of its own right after its tab (no target). Its terminal or mod keeps running
+    /// and its id stays; a tab it leaves empty closes. Returns the tab it is in now.
+    pub fn place_pane(&mut self, source: &str, target: Option<&str>, edge: crate::layout::Edge, new_tab: &str) -> Result<String, String> {
+        let is_pane = |m: &Model, id: &str| m.tab_of(id).and_then(|c| c.root.find(id)).is_some_and(Node::is_pane);
+        if !is_pane(self, source) {
+            return Err(format!("no pane {source:?}"));
+        }
+        let from = self.tab_of(source).unwrap().id.clone();
+        let Some(target) = target else {
+            if self.tab(&from).unwrap().root.panes().len() == 1 {
+                return Ok(from);
+            }
+            let space = self.space_of(&from).unwrap().id.clone();
+            let node = self.detach_pane(source);
+            let p = self.space_mut(&space).unwrap();
+            let at = p.tabs.iter().position(|c| c.id == from).map_or(p.tabs.len(), |i| i + 1);
+            p.tabs.insert(at, Tab::with_pane(new_tab, "", node));
+            self.select_tab(new_tab);
+            return Ok(new_tab.to_owned());
+        };
+        if !is_pane(self, target) {
+            return Err(format!("no target pane {target:?}"));
+        }
+        if source == target {
+            return Err("pane.move target is the pane itself".into());
+        }
+        let into = self.tab_of(target).unwrap().id.clone();
+        if into == from {
+            self.move_pane(source, target, Some(edge));
+            return Ok(into);
+        }
+        let machine = |m: &Model, id: &str| m.space_of(id).and_then(|s| s.machine.clone());
+        if machine(self, source) != machine(self, target) {
+            return Err("pane.move target is on another machine".into());
+        }
+        let container = self.fresh_id_on("s", machine(self, target).as_deref());
+        let mut node = self.detach_pane(source);
+        node.size = None;
+        let axis = if edge.vertical() { Axis::Row } else { Axis::Column };
+        let tab = self.tab_mut(&into).unwrap();
+        tab.root.split(target, axis, node, container);
+        if matches!(edge, crate::layout::Edge::Left | crate::layout::Edge::Top) {
+            tab.root.swap(source, target);
+        }
+        tab.zoomed = None;
+        tab.focus(source);
+        self.select_tab(&into);
+        Ok(into)
+    }
+
+    /// Takes a pane out of its tab, closing the tab (and its space) if it was the last.
+    fn detach_pane(&mut self, pane: &str) -> Node {
+        let node = self.tab_of(pane).and_then(|c| c.root.find(pane)).cloned().unwrap();
+        self.remove_pane(pane);
+        node
+    }
+
     pub fn swap_panes(&mut self, pane: &str, target: &str) -> Result<(), String> {
         let is_pane = |m: &Model, id: &str| m.tab_of(id).and_then(|c| c.root.find(id)).is_some_and(Node::is_pane);
         if !is_pane(self, pane) {
@@ -930,6 +988,44 @@ mod tests {
                 assert_eq!(source.abs_diff(target), 1);
             }
         }
+    }
+
+    #[test]
+    fn place_pane_moves_a_pane_across_tabs_and_out_to_a_tab_of_its_own() {
+        use crate::layout::Edge;
+        let mut m = model_with_one();
+        m.split("x1", Axis::Row, "x2", "t2");
+        m.add_tab("p1", Tab::new("c2", "logs", "x3", "t3"));
+        let viewer = Node::block("x4", Content::Mod { name: "web".into(), props: json!({}) });
+        m.add_tab("p1", Tab::with_pane("c3", "", viewer));
+
+        assert_eq!(m.place_pane("x3", Some("x1"), Edge::Bottom, "n1").as_deref(), Ok("c1"));
+        assert!(m.tab("c2").is_none(), "the tab it left empty closed");
+        assert_eq!(m.address_of("x3").as_deref(), Some("t3"));
+        assert_eq!(m.active_tab().map(|c| c.id.as_str()), Some("c1"));
+        assert_eq!(m.focused_pane().as_deref(), Some("x3"));
+        let parent = m.tab("c1").unwrap().root.parent_of("x3").unwrap();
+        assert_eq!(parent.axis(), Some(Axis::Column));
+        assert_eq!(parent.children().iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["x1", "x3"]);
+
+        assert_eq!(m.place_pane("x4", Some("x2"), Edge::Left, "n1").as_deref(), Ok("c1"), "a mod pane moves too");
+        let row = m.tab("c1").unwrap().root.parent_of("x4").unwrap();
+        let ids: Vec<_> = row.children().iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids.iter().position(|i| *i == "x4").unwrap() + 1, ids.iter().position(|i| *i == "x2").unwrap());
+        assert_eq!(m.tab("c1").unwrap().root.panes().len(), 4);
+
+        assert_eq!(m.place_pane("x2", None, Edge::Right, "n1").as_deref(), Ok("n1"));
+        let order: Vec<&str> = m.space("p1").unwrap().tabs.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(order, ["c1", "n1"], "its own tab comes right after the one it left");
+        assert_eq!(m.address_of("x2").as_deref(), Some("t2"));
+        assert_eq!(m.place_pane("x2", None, Edge::Right, "n2").as_deref(), Ok("n1"), "alone in its tab, it stays");
+
+        assert!(m.place_pane("x1", Some("x1"), Edge::Right, "n3").is_err());
+        assert!(m.place_pane("nope", None, Edge::Right, "n3").is_err());
+        m.add_space("p2", "far", "/far", Tab::new("c9", "", "x9", "t9"));
+        m.space_mut("p2").unwrap().machine = Some("box".into());
+        assert!(m.place_pane("x1", Some("x9"), Edge::Right, "n3").is_err(), "never to another machine");
+        assert_eq!(m.address_of("x1").as_deref(), Some("t1"));
     }
 
     #[test]
