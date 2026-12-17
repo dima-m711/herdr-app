@@ -7,7 +7,7 @@ Herdr Web is an unofficial, source-only fork of [Herdr](https://github.com/herdr
 - Xcode Command Line Tools (`xcode-select --install`).
 - Rust 1.95.0 (`rustup toolchain install 1.95.0`).
 - Zig 0.16.0 for aarch64 macOS, unpacked at `../.toolchains/zig-aarch64-macos-0.16.0/` relative to the checkout. Verify the download against Zig's published checksum.
-- Bun for the script tests; Node.js for tools that use it.
+- Bun 1.4.4 (the CI version) or newer for the script tests; older Bun versions cannot read the lockfile. Node.js is needed for tools that use it.
 - A compatible installed [herdr-core](https://github.com/herdrdev/herdr-core) (`hc`).
 
 Initialize the vendored Ghostty submodule:

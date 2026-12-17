@@ -137,7 +137,7 @@ See the [command reference](docs/commands.md) for arguments.
 
 ## Build from source
 
-For bugs, mod API requests and code contributions, see [Contributing](CONTRIBUTING.md).
+This fork doesn't accept issues or pull requests. For work on your own fork, see [BUILD.md](BUILD.md). The upstream project's contribution guide is at [Herdr](https://github.com/herdrdev/herdr-app/blob/master/CONTRIBUTING.md).
 
 Clone this repo with its submodules. Use Rust 1.95.0 and Zig 0.16.0, the versions used in [CI](.github/workflows/ci.yml).
 Linux needs the development packages listed in that workflow.
