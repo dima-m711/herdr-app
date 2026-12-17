@@ -1,0 +1,47 @@
+Herdr Web
+
+Herdr Web is an unofficial fork, not affiliated with or endorsed by the Herdr project.
+Based on Herdr (https://github.com/herdrdev/herdr-app).
+Copyright the Herdr authors. Licensed under Apache-2.0; see LICENSE.
+Includes herdr-app PR 1787 by wis-graph:
+https://github.com/herdrdev/herdr-app/pull/1787
+
+Modified by Dima Blochman: native web view ids, profiles, navigation commands,
+local file pages, site icons, pane titles and movement, source build tooling,
+endpoint isolation, and publication documentation. Names, icon and bundle id
+are retained; no trademark rights or endorsement are claimed.
+
+Files added, modified or removed relative to upstream master (11ca88f):
+  .github/workflows/release.yml (removed)
+  BUILD.md (added)
+  Cargo.lock
+  Cargo.toml
+  NOTICE (added)
+  README.md
+  THIRD-PARTY-NOTICES
+  api/herdr.d.ts
+  crates/herdr-shell/src/engine/quickjs/mod.rs
+  defaults/AGENTS.md
+  defaults/frame/palette/main.js
+  defaults/frame/settings/pages/privacy.js
+  defaults/frame/settings/pages/updates.js
+  defaults/herdr.d.ts
+  scripts/palette.test.ts
+  scripts/web-Info.plist (added)
+  scripts/web-build-app.sh (added)
+  scripts/web-switch.sh (added)
+  scripts/web-update.sh (added)
+  src/commands.rs
+  src/feedback.rs
+  src/main.rs
+  src/model.rs
+  src/mods.rs
+  src/native_views.rs
+  src/page_icons.rs (added)
+  src/settings.rs
+  src/telemetry.rs
+  src/terminal.rs
+  src/update.rs
+  src/window.rs
+
+Dependency and vendored component notices remain in THIRD-PARTY-NOTICES.

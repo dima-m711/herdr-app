@@ -28,6 +28,7 @@ const RETRY: Duration = Duration::from_secs(30 * 60);
 /// Where this app is installed: the folder (Linux) or bundle (macOS) an
 /// update replaces. Read once: after a swap this process's own file is gone.
 fn root() -> Option<PathBuf> {
+    if cfg!(feature = "web-build") { return None; }
     static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     ROOT.get_or_init(find_root).clone()
 }
@@ -111,7 +112,7 @@ fn checks_app() -> Option<PathBuf> {
 
 /// A release build checks the core; a source build only when pointed at a test release server.
 fn checks_core() -> bool {
-    option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some()
+    !cfg!(feature = "web-build") && (option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some())
 }
 
 #[derive(Default)]
@@ -151,7 +152,7 @@ fn env_disables_updates(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 pub fn disabled_by_env() -> bool {
-    *OFF_BY_ENV
+    cfg!(feature = "web-build") || *OFF_BY_ENV
 }
 
 pub fn automatic_updates() -> bool {
@@ -375,7 +376,7 @@ pub fn status() -> serde_json::Value {
         "notes": crate::update_notes::notes(ready.as_deref()),
         "core": core(),
         "mode": mode,
-        "off_because": disabled_by_env().then_some("HERDR_APP_NO_UPDATE"),
+        "off_because": if cfg!(feature = "web-build") { Some("Herdr Web") } else { disabled_by_env().then_some("HERDR_APP_NO_UPDATE") },
         "checked": checked,
         "check_failed": failed,
         "checks": checks,
@@ -940,6 +941,16 @@ fn after_update_managed(status: Result<serde_json::Value, String>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "web-build")]
+    #[test]
+    fn web_build_disables_endpoints() {
+        assert_eq!(super::root(), None);
+        assert_eq!(super::checks_app(), None);
+        assert!(!super::checks_core());
+        assert!(super::disabled_by_env());
+        assert!(!super::automatic_updates());
+    }
+
     use super::*;
 
     #[cfg(unix)]

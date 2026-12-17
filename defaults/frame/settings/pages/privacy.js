@@ -32,15 +32,16 @@ export const privacyPage = {
 
   privacy(t) {
     const s = telemetry();
-    const on = s ? s.setting : this.person.telemetry !== false;
+    const web = s?.off_because === "Herdr Web";
+    const on = !web && (s ? s.setting : this.person.telemetry !== false);
     const at = (secs) => new Date(secs * 1000).toLocaleString();
-    const why = s?.off_because ? `Off for now: ${s.off_because} is set where Herdr started.` : null;
+    const why = web ? "Off in Herdr Web." : s?.off_because ? `Off for now: ${s.off_because} is set where Herdr started.` : null;
     const rows = [
       this.row(
           t,
           "Share anonymous usage data",
           why ?? "Once a day: which agents and features you use, how many spaces and tabs, your system and Herdr's version. Never what's in your terminals, never names of files, folders or projects.",
-          this.toggle(t, "st-telemetry", on, (_e, cx) =>
+          web ? null : this.toggle(t, "st-telemetry", on, (_e, cx) =>
             this.change((p) => {
               if (on) p.telemetry = false;
               else delete p.telemetry;

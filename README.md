@@ -1,3 +1,17 @@
+# Herdr Web (unofficial)
+
+This is an unofficial fork, not affiliated with or endorsed by the Herdr project. It is **source only: no binaries or releases are published**. For the official app, downloads and support, see [Herdr](https://github.com/herdrdev/herdr-app).
+
+This fork adds native web views based on [herdrdev/herdr-app PR 1787](https://github.com/herdrdev/herdr-app/pull/1787) by wis-graph and additional host commands. Build it yourself on macOS with [BUILD.md](BUILD.md). Web builds disable telemetry, feedback and in-app updates, including core updates, regardless of release or endpoint environment variables. See [NOTICE](NOTICE) for attribution and modified files.
+
+This fork doesn't accept contributions, pull requests or issues. You're welcome to fork it for your own use under Apache-2.0.
+
+---
+
+## Upstream README
+
+The installation commands below install **official Herdr**, not this fork.
+
 # Herdr
 
 Herdr is a desktop app for terminals and coding agents. Keep work in spaces, see which agents need you, and leave terminals running when you close the window.

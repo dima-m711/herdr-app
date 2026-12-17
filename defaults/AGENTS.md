@@ -2,6 +2,10 @@
 
 <!-- Written by the Herdr app on every start. Edits here are overwritten. -->
 
+In the unofficial Herdr Web build (`web-build` Cargo feature), telemetry,
+feedback and app/core updates are off regardless of endpoint environment
+variables. Build and installation options are documented in the source's BUILD.md.
+
 If `AGENTS.local.md` is in this folder, read it too: the person's own notes
 on their setup (what they changed and how they like it). Herdr never writes
 or replaces it; put lasting notes about this machine's setup there.

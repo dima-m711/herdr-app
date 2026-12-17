@@ -45,7 +45,7 @@ export const updatesPage = {
           this.followUpdateCheck(cx);
           cx.notify();
         });
-    const disabled = "Updates are turned off by HERDR_APP_NO_UPDATE.";
+    const disabled = u.off_because === "Herdr Web" ? "Off in Herdr Web." : "Updates are turned off by HERDR_APP_NO_UPDATE.";
     const ready = !u.off_because && a.updates && a.ready;
     const staged = !ready ? null : u.mode === "auto"
       ? `${ready} is ready. It installs when you quit or restart.`

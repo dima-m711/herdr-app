@@ -1,13 +1,14 @@
 #!/bin/bash
 # Builds "Herdr Web.app" for daily use beside the
-# official Herdr.app. A source build: HERDR_APP_RELEASE is unset at compile time, so it never
-# updates itself or the core and sends no telemetry, however it is launched. Its own name and
+# official Herdr.app. The web-build feature disables telemetry, feedback and updates,
+# regardless of release or endpoint environment variables. Its own name and
 # bundle id (dev.herdr.app.web) keep the official updater and the herdr-app CLI link off it.
 # It uses the same app home (~/.config/herdr-app) and the installed herdr-core.
 #
 #   scripts/web-build-app.sh           build, then install to ~/Applications/Herdr Web.app
 #                                      unless Herdr Web is running (exit 3)
 #   scripts/web-build-app.sh --verify  only check the installed bundle
+#   scripts/web-build-app.sh --build-only  stage and verify without installing
 set -euo pipefail
 src=$(cd "$(dirname "$0")/.." && pwd)
 app=${HERDR_WEB_APP:-$HOME/Applications/Herdr Web.app}
@@ -25,7 +26,14 @@ verify() {
   echo "verify: $app is $id, commit $(/usr/libexec/PlistBuddy -c 'Print :HerdrWebCommit' "$plist")"
 }
 
-if [[ ${1:-} == --verify ]]; then verify; exit; fi
+build_only=false
+case ${1:-} in
+  --verify) verify; exit ;;
+  --build-only) build_only=true ;;
+  '') ;;
+  *) echo "Usage: $0 [--verify|--build-only]" >&2; exit 2 ;;
+esac
+[[ $# -le 1 ]] || { echo "Usage: $0 [--verify|--build-only]" >&2; exit 2; }
 
 cd "$src"
 [[ -z $(git status --porcelain --untracked-files=no) ]] || { echo "web-build-app: $src has uncommitted changes" >&2; exit 1; }
@@ -33,18 +41,25 @@ commit=$(git rev-parse --short HEAD)
 version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
 toolchains=$src/../.toolchains
 env -u HERDR_APP_RELEASE -u HERDR_RELEASES_URL ZIG="$toolchains/zig-aarch64-macos-0.16.0/zig" \
-  PATH="$toolchains/zig-aarch64-macos-0.16.0:$PATH" cargo +1.95.0 build --release --locked
+  PATH="$toolchains/zig-aarch64-macos-0.16.0:$PATH" cargo +1.95.0 build --release --locked --features web-build -j "${CARGO_BUILD_JOBS:-2}"
 
 stage="$stage_dir/Herdr Web.app"
 rm -rf "$stage"
 mkdir -p "$stage/Contents/MacOS" "$stage/Contents/Resources"
 cp target/release/herdr-app "$stage/Contents/MacOS/Herdr Web"
 cp assets/icons/Herdr.icns "$stage/Contents/Resources/Herdr.icns"
-cp LICENSE THIRD-PARTY-NOTICES "$stage/Contents/Resources/"
+cp LICENSE NOTICE THIRD-PARTY-NOTICES "$stage/Contents/Resources/"
 cp scripts/web-Info.plist "$stage/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" -c "Set :CFBundleVersion $version.$commit" \
   -c "Add :HerdrWebCommit string $commit" "$stage/Contents/Info.plist"
 codesign --force --sign - "$stage"
+
+if $build_only; then
+  app="$stage"
+  verify
+  echo "web-build-app: built $stage ($version, $commit); not installed"
+  exit
+fi
 
 if running; then
   echo "web-build-app: built $stage ($commit). Quit Herdr Web first, then run scripts/web-build-app.sh again to install it." >&2
